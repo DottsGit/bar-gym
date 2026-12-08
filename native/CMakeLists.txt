@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.18)
+project(BarGymAI LANGUAGES CXX)
+
+set(RECOIL "" CACHE PATH "Optional Recoil engine source tree (vendored headers in include/ are used by default)")
+if(RECOIL)
+  set(BAR_GYM_INCLUDE "${RECOIL}/rts")
+else()
+  set(BAR_GYM_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+endif()
+
+add_library(SkirmishAI SHARED BarGymAI.cpp)
+target_include_directories(SkirmishAI PRIVATE "${BAR_GYM_INCLUDE}")
+target_compile_features(SkirmishAI PRIVATE cxx_std_17)
+target_compile_definitions(SkirmishAI PRIVATE BUILDING_AI BUILDING_SKIRMISH_AI)
+
+if(WIN32)
+  target_link_libraries(SkirmishAI PRIVATE ws2_32)
+  if(MSVC)
+    set_target_properties(SkirmishAI PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+endif()
