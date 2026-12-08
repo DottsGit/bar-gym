@@ -500,6 +500,7 @@ struct GymBot {
     bool factory_rally_compat = true;
     bool connected = false;
     bool closing = false;
+    bool awaiting_reply = false;
     int seq = 0;
     int last_obs_frame = -1;
     int dispatched = 0;
@@ -521,6 +522,7 @@ struct GymBot {
     std::vector<TeamMeta> teams;
     std::vector<DamageEvent> damage_events;
     std::vector<FeedbackItem> feedback;
+    std::vector<std::string> lua_messages;
 };
 
 std::map<int, GymBot> bots;
@@ -1146,6 +1148,9 @@ void execute_lua_rules(GymBot& b, int id, const std::string& msg) {
     cmd.inSize = static_cast<int>(msg.size());
     cmd.ret_outData = out_buf;
     b.cb->Engine_handleCommand(id, COMMAND_TO_ID_ENGINE, -1, COMMAND_CALL_LUA_RULES, &cmd);
+    if (out_buf[0] != '\0' && b.lua_messages.size() < 64) {
+        b.lua_messages.emplace_back(out_buf);
+    }
 }
 
 int on_init(int id, const SInitEvent* event) {
@@ -1386,48 +1391,79 @@ int on_update(GymBot& b, int id, int frame) {
     w.raw(']');
     b.feedback.clear();
 
+    // Synced LuaRules messages / responses since previous observation
+    w.key("lua_messages", true);
+    w.raw('[');
+    for (size_t i = 0; i < b.lua_messages.size(); ++i) {
+        if (i > 0) w.raw(',');
+        w.str_val(b.lua_messages[i]);
+    }
+    w.raw(']');
+    b.lua_messages.clear();
+
     w.raw('}');
 
-    // Synchronous lockstep: send obs and wait for action batch on this exact sim frame
+    // Synchronous lockstep: send obs now; in multi-seat self-play, let all due seats send their
+    // observations on this frame first before blocking on replies so Python can batch both seats
+    // simultaneously without deadlocking Recoil's single-threaded EVENT_UPDATE loop.
     if (!send_packet(b.sock, w.str())) {
         b.closing = true;
         close_socket(b.sock);
         b.sock = INVALID_SOCK;
         return 0;
     }
+    b.awaiting_reply = true;
 
-    std::string reply_raw;
-    if (!recv_packet(b.sock, reply_raw)) {
-        b.closing = true;
-        close_socket(b.sock);
-        b.sock = INVALID_SOCK;
-        return 0;
-    }
-
-    JsonValue reply;
-    JsonParser parser(reply_raw);
-    if (!parser.parse(reply) || reply.type != JsonValue::Object) return 0;
-
-    if (const auto* v_cad = reply.get("cadence"); v_cad && v_cad->type == JsonValue::Number) {
-        b.cadence = std::max(1, v_cad->as_int(b.cadence));
-    }
-
-    if (const auto* v_orders = reply.get("orders"); v_orders && v_orders->type == JsonValue::Array) {
-        for (const auto& ord : v_orders->arr) {
-            if (ord.type == JsonValue::Object) execute_order(b, id, frame, ord);
+    for (const auto& kv : bots) {
+        if (kv.first > id) {
+            const GymBot& other = kv.second;
+            if (other.connected && !other.closing && other.sock != INVALID_SOCK &&
+                (other.last_obs_frame < 0 || frame - other.last_obs_frame >= other.cadence)) {
+                return 0;
+            }
         }
     }
 
-    if (const auto* v_rules = reply.get("lua_rules"); v_rules && v_rules->type == JsonValue::Array) {
-        for (const auto& m : v_rules->arr) {
-            if (m.type == JsonValue::String && !m.s.empty()) execute_lua_rules(b, id, m.s);
-        }
-    }
+    for (auto& kv : bots) {
+        int bid = kv.first;
+        GymBot& bot = kv.second;
+        if (!bot.awaiting_reply) continue;
+        bot.awaiting_reply = false;
+        if (bot.closing || bot.sock == INVALID_SOCK) continue;
 
-    if (const auto* v_quit = reply.get("quit"); v_quit && v_quit->as_bool(false)) {
-        b.closing = true;
-        close_socket(b.sock);
-        b.sock = INVALID_SOCK;
+        std::string reply_raw;
+        if (!recv_packet(bot.sock, reply_raw)) {
+            bot.closing = true;
+            close_socket(bot.sock);
+            bot.sock = INVALID_SOCK;
+            continue;
+        }
+
+        JsonValue reply;
+        JsonParser parser(reply_raw);
+        if (!parser.parse(reply) || reply.type != JsonValue::Object) continue;
+
+        if (const auto* v_cad = reply.get("cadence"); v_cad && v_cad->type == JsonValue::Number) {
+            bot.cadence = std::max(1, v_cad->as_int(bot.cadence));
+        }
+
+        if (const auto* v_orders = reply.get("orders"); v_orders && v_orders->type == JsonValue::Array) {
+            for (const auto& ord : v_orders->arr) {
+                if (ord.type == JsonValue::Object) execute_order(bot, bid, frame, ord);
+            }
+        }
+
+        if (const auto* v_rules = reply.get("lua_rules"); v_rules && v_rules->type == JsonValue::Array) {
+            for (const auto& m : v_rules->arr) {
+                if (m.type == JsonValue::String && !m.s.empty()) execute_lua_rules(bot, bid, m.s);
+            }
+        }
+
+        if (const auto* v_quit = reply.get("quit"); v_quit && v_quit->as_bool(false)) {
+            bot.closing = true;
+            close_socket(bot.sock);
+            bot.sock = INVALID_SOCK;
+        }
     }
 
     return 0;
@@ -1534,6 +1570,13 @@ extern "C" EXPORT(int) handleEvent(int id, int topic, const void* data) {
             const auto* ev = static_cast<const SEnemyDestroyedEvent*>(data);
             b.units_killed++;
             if (ev) b.headings.erase(ev->enemy);
+            return 0;
+        }
+        case EVENT_LUA_MESSAGE: {
+            const auto* ev = static_cast<const SLuaMessageEvent*>(data);
+            if (ev && ev->inData && ev->inData[0] != '\0' && b.lua_messages.size() < 64) {
+                b.lua_messages.emplace_back(ev->inData);
+            }
             return 0;
         }
         default:

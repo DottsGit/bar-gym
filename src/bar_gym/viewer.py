@@ -24,7 +24,11 @@ import time
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
+
+from bar_gym.icons import BarIconArchive
 
 
 def _classify_unit_def(d: dict[str, Any]) -> str:
@@ -119,8 +123,16 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   .bar-bg { height: 7px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 3px; }
   .bar-fg { height: 100%; transition: width 0.12s; }
   canvas.spark { width: 100%; height: 68px; display: block; }
-  .orders { font-family: ui-monospace, monospace; font-size: 11px; max-height: 150px; overflow-y: auto; line-height: 1.45; color: #cbd5e1; }
-  .inspect { font-family: ui-monospace, monospace; font-size: 11px; color: #cbd5e1; min-height: 44px; }
+  .orders { font-family: ui-monospace, monospace; font-size: 11px; max-height: 120px; overflow-y: auto; line-height: 1.45; color: #cbd5e1; }
+  .inspect { font-family: ui-monospace, monospace; font-size: 11px; color: #cbd5e1; min-height: 48px; display: flex; gap: 8px; align-items: center; }
+  .inspect img { width: 32px; height: 32px; flex-shrink: 0; image-rendering: auto; }
+  .roster-grid { display: flex; flex-wrap: wrap; gap: 5px; max-height: 136px; overflow-y: auto; }
+  .roster-chip { display: inline-flex; align-items: center; gap: 4px; background: #141f30; border: 1px solid var(--border);
+                 border-radius: 5px; padding: 2px 6px; font-size: 11px; font-family: ui-monospace, monospace; }
+  .roster-chip.foe { border-color: rgba(239, 68, 68, 0.45); background: rgba(127, 29, 29, 0.25); }
+  .roster-chip img { width: 16px; height: 16px; }
+  .roster-sub { font-size: 10px; color: var(--muted); margin: 4px 0 3px 0; text-transform: uppercase; letter-spacing: 0.05em; }
+  input[type=range] { width: 76px; accent-color: var(--accent); vertical-align: middle; }
 </style>
 </head>
 <body>
@@ -145,6 +157,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
         <option value="0">Max (Uncapped)</option>
       </select>
     </label>
+    <label style="color:var(--muted);font-size:12px">Icons
+      <input id="iconScale" type="range" min="0.7" max="2.0" step="0.05" value="1.25" />
+    </label>
     <button id="btnOrders" class="active">Orders</button>
     <button id="btnTerrain" class="active">Terrain</button>
   </div>
@@ -153,14 +168,11 @@ _HTML_PAGE = r"""<!DOCTYPE html>
   <div class="canvas-wrap">
     <canvas id="map"></canvas>
     <div class="overlay-legend">
-      <span class="leg"><span class="sw" style="background:#38bdf8"></span>Commander</span>
-      <span class="leg"><span class="sw" style="background:#60a5fa"></span>Factory</span>
-      <span class="leg"><span class="sw" style="background:#22d3ee"></span>Mex</span>
-      <span class="leg"><span class="sw" style="background:#facc15"></span>Energy</span>
-      <span class="leg"><span class="sw" style="background:#34d399"></span>Builder</span>
-      <span class="leg"><span class="sw" style="background:#93c5fd"></span>Army</span>
-      <span class="leg"><span class="sw" style="background:#ef4444"></span>Enemy LOS</span>
-      <span class="leg"><span class="sw" style="background:#f97316;border-radius:50%"></span>Radar Blip</span>
+      <span class="leg"><span class="sw" style="background:#38bdf8"></span>Own (BAR Icons)</span>
+      <span class="leg"><span class="sw" style="background:#4ade80"></span>Ally</span>
+      <span class="leg"><span class="sw" style="background:#ef4444"></span>Enemy (LOS)</span>
+      <span class="leg"><span class="sw" style="background:#f59e0b;border-radius:50%"></span>Radar Blip</span>
+      <span class="leg" style="color:var(--muted)">Hover any unit for details</span>
     </div>
   </div>
   <aside>
@@ -182,12 +194,19 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
     <div class="card">
+      <h3>Unit Roster</h3>
+      <div class="roster-sub">Own Units</div>
+      <div id="rosterOwn" class="roster-grid"></div>
+      <div class="roster-sub" style="margin-top:6px">Enemy Visible</div>
+      <div id="rosterFoe" class="roster-grid"></div>
+    </div>
+    <div class="card">
       <h3>Income &amp; Army Timeline</h3>
       <canvas id="spark" class="spark"></canvas>
     </div>
     <div class="card">
       <h3>Unit Inspector (Hover Map)</h3>
-      <div id="inspect" class="inspect">Move cursor over any unit to inspect def, HP, and current command.</div>
+      <div id="inspect" class="inspect">Move cursor over any unit to inspect icon, name, HP, and command.</div>
     </div>
     <div class="card">
       <h3>Recent Orders</h3>
@@ -197,6 +216,7 @@ _HTML_PAGE = r"""<!DOCTYPE html>
 </main>
 <script>
 let mapData = null, state = null, showOrders = true, showTerrain = true;
+let iconScale = 1.25;
 let hoverWorld = null, terrainCanvas = null;
 const canvas = document.getElementById('map');
 const ctx = canvas.getContext('2d');
@@ -208,6 +228,77 @@ const ROLE_COLORS = {
   energy: '#facc15', defense: '#a78bfa', builder: '#34d399',
   building: '#64748b', army: '#93c5fd'
 };
+const TEAM_COLORS = { 0: '#38bdf8', 1: '#4ade80', 2: '#ef4444', 3: '#f59e0b' };
+const Z_ORDER = { building: 0, extractor: 1, energy: 1, defense: 2, army: 3, builder: 4, factory: 5, commander: 6 };
+
+// Real BAR icon loader + GL_MODULATE RGB-multiply team tint cache
+const rawIcons = new Map();
+const tintedCache = new Map();
+const tintedUrlCache = new Map();
+
+function ensureRawIcon(iconPath) {
+  if (!iconPath) return null;
+  let rec = rawIcons.get(iconPath);
+  if (rec) return rec.ready ? rec.img : null;
+  const img = new Image();
+  rec = { img, ready: false };
+  rawIcons.set(iconPath, rec);
+  img.onload = () => { rec.ready = true; draw(); if (state) updateRoster(state.units || []); };
+  img.src = '/api/icon/' + encodeURIComponent(iconPath);
+  return null;
+}
+
+function tintIconCanvas(img, hexColor) {
+  const sz = 64;
+  const off = document.createElement('canvas');
+  off.width = sz; off.height = sz;
+  const c = off.getContext('2d');
+  c.drawImage(img, 0, 0, sz, sz);
+  const id = c.getImageData(0, 0, sz, sz);
+  const d = id.data;
+  const tr = parseInt(hexColor.slice(1, 3), 16) / 255;
+  const tg = parseInt(hexColor.slice(3, 5), 16) / 255;
+  const tb = parseInt(hexColor.slice(5, 7), 16) / 255;
+  // Exact GL_MODULATE multiply: preserves crisp dark BAR outlines + shades white interiors cleanly
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] === 0) continue;
+    d[i]     = Math.round(d[i]     * tr);
+    d[i + 1] = Math.round(d[i + 1] * tg);
+    d[i + 2] = Math.round(d[i + 2] * tb);
+  }
+  c.putImageData(id, 0, 0);
+  return off;
+}
+
+function getTintedIcon(iconPath, hexColor) {
+  const img = ensureRawIcon(iconPath);
+  if (!img) return null;
+  const key = iconPath + '|' + hexColor;
+  let off = tintedCache.get(key);
+  if (!off) {
+    off = tintIconCanvas(img, hexColor);
+    tintedCache.set(key, off);
+  }
+  return off;
+}
+
+function getTintedDataUrl(iconPath, hexColor) {
+  const key = iconPath + '|' + hexColor;
+  let url = tintedUrlCache.get(key);
+  if (url) return url;
+  const off = getTintedIcon(iconPath, hexColor);
+  if (!off) return '';
+  url = off.toDataURL();
+  tintedUrlCache.set(key, url);
+  return url;
+}
+
+function unitIconPx(def) {
+  // Scale BAR's native icontypes.lua relative sizes (0.53 for Tick .. 1.84 for Commander) into
+  // glanceable screen pixels so every unit silhouette is immediately recognizable at a glance.
+  const relSize = (def && def.icon_size) ? def.icon_size : 0.9;
+  return Math.max(12, Math.min(44, (7.5 + 12.5 * relSize) * iconScale));
+}
 
 function buildTerrainCanvas(m) {
   if (!m || !m.elevation || !m.elevation.data) return null;
@@ -310,10 +401,16 @@ function draw() {
       ctx.stroke();
     }
 
-    // Units
-    let hovered = null, bestD2 = (22 / Math.max(scale, 1e-4)) ** 2;
-    for (const u of state.units) {
-      const def = (mapData.defs || {})[String(u.def)] || {};
+    // Units (z-ordered like BAR: eco/buildings -> army/builders -> factories -> commanders on top)
+    let hovered = null, bestD2 = (26 / Math.max(scale, 1e-4)) ** 2;
+    const defs = mapData.defs || {};
+    const sorted = state.units.slice().sort((a, b) => {
+      const ra = (defs[String(a.def)] || {}).role || 'army';
+      const rb = (defs[String(b.def)] || {}).role || 'army';
+      return (Z_ORDER[ra] || 3) - (Z_ORDER[rb] || 3);
+    });
+    for (const u of sorted) {
+      const def = defs[String(u.def)] || {};
       const role = def.role || 'army';
       const x = sx(u.x), y = sy(u.z);
       if (hoverWorld) {
@@ -322,45 +419,80 @@ function draw() {
         if (d2 < bestD2) { bestD2 = d2; hovered = {u, def}; }
       }
       if (u.rel === 3) {
-        ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(249, 115, 22, 0.85)'; ctx.fill();
+        ctx.beginPath(); ctx.arc(x, y, Math.max(3.5, 3.8 * iconScale), 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.9)'; ctx.fill();
+        ctx.strokeStyle = '#0b1018'; ctx.lineWidth = 1; ctx.stroke();
         continue;
       }
-      const isEnemy = u.rel === 2;
-      const isAlly = u.rel === 1;
-      const col = isEnemy ? '#ef4444' : isAlly ? '#4ade80' : (ROLE_COLORS[role] || '#93c5fd');
-      const r = role === 'commander' ? 6.5 : role === 'factory' ? 6.0 : (role === 'extractor' || role === 'energy' || role === 'defense' || role === 'building') ? 4.2 : 3.2;
-
-      ctx.fillStyle = col;
-      if (role === 'factory' || role === 'building' || role === 'extractor' || role === 'energy') {
-        ctx.fillRect(x - r, y - r, r * 2, r * 2);
-        if (u.build !== undefined && u.build < 0.99) {
-          ctx.strokeStyle = '#fde047'; ctx.lineWidth = 1.2; ctx.strokeRect(x - r - 1, y - r - 1, r*2 + 2, r*2 + 2);
+      const teamCol = TEAM_COLORS[u.rel] || '#93c5fd';
+      const sprite = def.icon ? getTintedIcon(def.icon, teamCol) : null;
+      const underBuild = (u.build !== undefined && u.build < 0.99);
+      let halfR = 6;
+      if (sprite) {
+        const px = unitIconPx(def);
+        halfR = px * 0.5;
+        ctx.save();
+        if (underBuild) ctx.globalAlpha = 0.62;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(sprite, x - halfR, y - halfR, px, px);
+        ctx.restore();
+        if (underBuild) {
+          ctx.beginPath();
+          ctx.arc(x, y, halfR + 1.5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.max(0.05, u.build));
+          ctx.strokeStyle = '#fde047'; ctx.lineWidth = 1.6; ctx.stroke();
         }
-      } else if (role === 'commander') {
-        ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
       } else {
+        const col = u.rel === 2 ? '#ef4444' : u.rel === 1 ? '#4ade80' : (ROLE_COLORS[role] || '#93c5fd');
+        const r = (role === 'commander' ? 7 : role === 'factory' ? 6.5 : 4) * iconScale;
+        halfR = r;
+        ctx.fillStyle = col;
         ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = '#0b1018'; ctx.lineWidth = 1; ctx.stroke();
       }
       // HP bar when damaged
       if (u.hp > 0 && u.maxhp > 0 && u.hp < u.maxhp * 0.98) {
         const frac = Math.max(0, Math.min(1, u.hp / u.maxhp));
-        ctx.fillStyle = '#000'; ctx.fillRect(x - r, y - r - 4, r * 2, 2.5);
+        const bw = Math.max(12, halfR * 1.6);
+        ctx.fillStyle = '#000'; ctx.fillRect(x - bw / 2, y - halfR - 5, bw, 3);
         ctx.fillStyle = frac > 0.5 ? '#22c55e' : frac > 0.25 ? '#f59e0b' : '#ef4444';
-        ctx.fillRect(x - r, y - r - 4, r * 2 * frac, 2.5);
+        ctx.fillRect(x - bw / 2, y - halfR - 5, bw * frac, 3);
       }
     }
     if (hovered) {
       const {u, def} = hovered;
       const relStr = ['Own', 'Ally', 'Enemy (LOS)', 'Radar Blip'][u.rel] || u.rel;
+      const col = TEAM_COLORS[u.rel] || '#93c5fd';
+      const url = def.icon ? getTintedDataUrl(def.icon, col) : '';
+      const imgTag = url ? `<img src="${url}" />` : '';
+      const label = def.human && def.human !== def.name ? `${def.human} <span style="color:var(--muted)">(${def.name})</span>` : (def.name || ('def#'+u.def));
       document.getElementById('inspect').innerHTML =
-        `<b>${def.name || ('def#'+u.def)}</b> (${relStr}, #${u.id})<br>` +
+        `${imgTag}<div><b>${label}</b> · ${relStr} #${u.id}<br>` +
         `HP: ${Math.round(u.hp)}/${Math.round(u.maxhp)} · Build: ${Math.round((u.build||0)*100)}%<br>` +
-        `Cmd: ${u.cmd} (qlen=${u.qlen}) @ (${Math.round(u.x)}, ${Math.round(u.z)})`;
+        `Cmd: ${u.cmd} (q=${u.qlen}) @ (${Math.round(u.x)}, ${Math.round(u.z)})</div>`;
     }
   }
   ctx.restore();
+}
+
+function updateRoster(units) {
+  const defs = (mapData && mapData.defs) || {};
+  const countsOwn = new Map(), countsFoe = new Map();
+  for (const u of (units || [])) {
+    if (u.rel === 0) countsOwn.set(u.def, (countsOwn.get(u.def) || 0) + 1);
+    else if (u.rel === 2) countsFoe.set(u.def, (countsFoe.get(u.def) || 0) + 1);
+  }
+  const renderList = (map, col, cls) => {
+    const items = Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
+    if (!items.length) return '<span style="color:var(--muted);font-size:11px">None visible</span>';
+    return items.slice(0, 18).map(([did, cnt]) => {
+      const d = defs[String(did)] || {};
+      const url = d.icon ? getTintedDataUrl(d.icon, col) : '';
+      const nm = d.human || d.name || ('#' + did);
+      return `<span class="roster-chip ${cls}" title="${d.name || ''}">${url ? `<img src="${url}"/>` : ''}<span>${cnt}× ${nm}</span></span>`;
+    }).join('');
+  };
+  document.getElementById('rosterOwn').innerHTML = renderList(countsOwn, TEAM_COLORS[0], '');
+  document.getElementById('rosterFoe').innerHTML = renderList(countsFoe, TEAM_COLORS[2], 'foe');
 }
 
 function drawSpark(hist) {
@@ -401,6 +533,7 @@ async function postControl(body) {
 document.getElementById('btnPause').onclick = () => postControl({paused: !(state && state.paused)});
 document.getElementById('btnStep').onclick = () => postControl({step_once: true});
 document.getElementById('speedSel').onchange = e => postControl({target_speed: parseFloat(e.target.value)});
+document.getElementById('iconScale').oninput = e => { iconScale = parseFloat(e.target.value); draw(); };
 document.getElementById('btnOrders').onclick = e => { showOrders = !showOrders; e.target.classList.toggle('active', showOrders); draw(); };
 document.getElementById('btnTerrain').onclick = e => { showTerrain = !showTerrain; e.target.classList.toggle('active', showTerrain); draw(); };
 
@@ -449,6 +582,7 @@ async function poll() {
         document.getElementById('orders').innerHTML = s.order_log.slice(-14).reverse().join('<br>');
       }
       draw();
+      updateRoster(s.units || []);
       drawSpark(s.history || []);
     }
   } catch (e) {}
@@ -477,8 +611,10 @@ class LiveViewer:
         port: int = 8788,
         target_speed: float = 0.0,
         episode_label: str = 'Live BarGym',
+        game_data: str | Path | None = None,
     ) -> None:
         self.host = host
+        self._icons = BarIconArchive(game_data=game_data)
         self._lock = threading.Lock()
         self._map_payload: dict[str, Any] = {}
         self._map_gen: int = 0
@@ -531,6 +667,18 @@ class LiveViewer:
                     with viewer._lock:
                         payload = dict(viewer._state)
                     self._send_json(payload)
+                elif self.path.startswith('/api/icon/'):
+                    rel = unquote(self.path[len('/api/icon/'):])
+                    png = viewer._icons.get_png(rel)
+                    if png is None:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(png)))
+                    self.send_header('Cache-Control', 'public, max-age=86400')
+                    self.end_headers()
+                    self.wfile.write(png)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -569,9 +717,17 @@ class LiveViewer:
         def_roles: dict[int, str] = {}
         for k, d in (map_info.get('defs') or {}).items():
             role = _classify_unit_def(d)
-            compact_defs[str(k)] = {'name': d.get('name', ''), 'role': role}
+            uname = str(d.get('name', ''))
+            icon_path, icon_size, human_name = self._icons.unit_info(uname)
+            compact_defs[str(k)] = {
+                'name': uname,
+                'human': human_name,
+                'role': role,
+                'icon': icon_path,
+                'icon_size': round(icon_size, 3),
+            }
             if str(k).isdigit():
-                def_names[int(k)] = str(d.get('name', ''))
+                def_names[int(k)] = human_name or uname
                 def_roles[int(k)] = role
         spots = _cluster_metal_spots(map_info.get('metal') or [])
         with self._lock:

@@ -3,6 +3,7 @@ from bar_gym.arena import ArenaRoundSpec, ArenaSession
 from bar_gym.batching import BatcherStats, DynamicMicroBatcher
 from bar_gym.config import BarGymConfig, HeadlessSettings
 from bar_gym.env import BarEnv, normalize_orders
+from bar_gym.icons import BarIconArchive
 from bar_gym.native_build import build_native_ai, install_ai, locate_native_ai
 from bar_gym.protocol import ProtocolError, TcpIpcServer, recv_message, send_message
 from bar_gym.vec_env import AsyncBarVecEnv, SyncBarVecEnv
@@ -14,6 +15,7 @@ __all__ = [
     'AsyncBarVecEnv',
     'BarEnv',
     'BarGymConfig',
+    'BarIconArchive',
     'BatcherStats',
     'DynamicMicroBatcher',
     'HeadlessSettings',
