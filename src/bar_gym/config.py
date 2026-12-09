@@ -127,13 +127,65 @@ def opponent_ai_block(spec: str, team: int = 1, name: str | None = None,
     return f'ShortName={short};Version={ver};Name={name or short};Host=0;Team={team};'
 
 
-def write_minimal_widget_config(write_dir: str | Path) -> None:
-    """Write a minimal ``LuaUI/Config/BYAR.lua`` that disables all BAR UI widgets in headless mode.
+def write_minimal_widget_config(
+    write_dir: str | Path,
+    enable_quit_widget: bool = False,
+    disabled_widgets: Sequence[str] = (),
+) -> None:
+    """Write a minimal LuaUI config that disables BAR UI widgets in headless mode.
 
-    Uses a Lua metatable on ``order`` returning ``0`` for every widget name so all 300+ BAR UI
-    widgets stay disabled across game versions without maintaining a hardcoded widget list.
+    When ``enable_quit_widget`` is False, intentionally short-circuits ``BYAR.lua`` so LuaUI
+    exits before loading BAR's 300+ UI widgets (0 MB UI overhead).
+    When ``enable_quit_widget`` is True, installs a tiny ``LuaUI/Widgets/bargym_quit.lua``
+    widget with a valid sandbox-safe ``BYAR.lua`` that disables all ``disabled_widgets`` and
+    calls ``Spring.SendCommands('quitforce')`` when ``bargym-quit.txt`` appears so Recoil
+    flushes its ``.sdfz`` replay cleanly to disk.
     """
-    cfg_path = Path(write_dir) / 'LuaUI' / 'Config' / 'BYAR.lua'
+    wd = Path(write_dir)
+    if enable_quit_widget:
+        wpath = wd / 'LuaUI' / 'Widgets' / 'bargym_quit.lua'
+        wpath.parent.mkdir(parents=True, exist_ok=True)
+        wpath.write_text(
+            'function widget:GetInfo()\n'
+            '    return {\n'
+            '        name = "BarGym Quit",\n'
+            '        desc = "Cleanly exits headless engine when bargym-quit.txt is written so demos flush",\n'
+            '        author = "BarGym",\n'
+            '        date = "2026",\n'
+            '        license = "MIT",\n'
+            '        layer = -1000000,\n'
+            '        enabled = true,\n'
+            '    }\n'
+            'end\n'
+            'local elapsed = 0\n'
+            'function widget:Update(dt)\n'
+            '    elapsed = elapsed + (dt or 0)\n'
+            '    if elapsed >= 0.05 then\n'
+            '        elapsed = 0\n'
+            '        local f = io.open("bargym-quit.txt", "r")\n'
+            '        if f then\n'
+            '            f:close()\n'
+            '            Spring.SendCommands("quitforce")\n'
+            '        end\n'
+            '    end\n'
+            'end\n'
+            'function widget:GameOver()\n'
+            '    Spring.SendCommands("quitforce")\n'
+            'end\n',
+            encoding='utf-8',
+        )
+        cfg_path = wd / 'LuaUI' / 'Config' / 'BYAR.lua'
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        lines = ['return {', '\tallowUserWidgets = true,', '\tdata = {},', '\torder = {']
+        for name in disabled_widgets:
+            esc = name.replace('\\', '\\\\').replace('"', '\\"')
+            lines.append(f'\t\t["{esc}"] = 0,')
+        lines.append('\t\t["BarGym Quit"] = 1,')
+        lines.append('\t},')
+        lines.append('}')
+        cfg_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        return
+    cfg_path = wd / 'LuaUI' / 'Config' / 'BYAR.lua'
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
     cfg_path.write_text(
         'return {\n'

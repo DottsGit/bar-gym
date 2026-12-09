@@ -219,7 +219,7 @@ class BarEnv(_GymBase):
         if self.widget_config_fn is not None:
             self.widget_config_fn(self._work_dir)
         elif self.config.headless.disable_all_widgets:
-            write_minimal_widget_config(self._work_dir)
+            write_minimal_widget_config(self._work_dir, enable_quit_widget=bool(self.config.keep_demo_path))
 
         token = secrets.token_hex(16)
         self._server = TcpIpcServer(host='127.0.0.1', port=0, backlog=8)
@@ -508,6 +508,12 @@ class BarEnv(_GymBase):
 
     def _stop_process(self) -> None:
         self._running = False
+        clean_quit = bool(self.config.keep_demo_path and self._work_dir is not None and self._process is not None and self._process.poll() is None)
+        if clean_quit and self._work_dir is not None:
+            try:
+                (self._work_dir / 'bargym-quit.txt').write_text('quit', encoding='utf-8')
+            except OSError:
+                clean_quit = False
         for team in list(self._seats):
             try:
                 send_message(self._seats[team], {'type': 'act', 'seq': 0, 'orders': [], 'quit': True})
@@ -518,6 +524,11 @@ class BarEnv(_GymBase):
             self._server.close()
             self._server = None
         if self._process is not None:
+            if clean_quit and self._process.poll() is None:
+                try:
+                    self._process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    pass
             if self._process.poll() is None:
                 self._process.terminate()
                 try:
