@@ -511,7 +511,9 @@ class BarEnv(_GymBase):
         clean_quit = bool(self.config.keep_demo_path and self._work_dir is not None and self._process is not None and self._process.poll() is None)
         if clean_quit and self._work_dir is not None:
             try:
-                (self._work_dir / 'bargym-quit.txt').write_text('quit', encoding='utf-8')
+                qpath = self._work_dir / 'LuaUI' / 'Config' / 'bargym-quit.txt'
+                qpath.parent.mkdir(parents=True, exist_ok=True)
+                qpath.write_text('quit', encoding='utf-8')
             except OSError:
                 clean_quit = False
         for team in list(self._seats):
