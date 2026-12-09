@@ -317,12 +317,18 @@ class BarEnv(_GymBase):
                 pass
 
     def _resolve_outcome(self, terminated: bool, truncated: bool) -> bool | None:
-        """Infer team 0 win/loss/None from EVENT_RELEASE reasons + infolog elimination lines."""
+        """Infer team 0 win/loss/None from EVENT_RELEASE reasons, C++ obs elimination events, and flushed infolog."""
         r0 = self._closed_reasons.get(0)
         if r0 == 2:
             return False  # Recoil EVENT_RELEASE reason 2 = team died
         r1 = self._closed_reasons.get(1)
         if r1 == 2:
+            return True
+        last0 = self._last_obs.get(0) or {}
+        elim_obs = {int(t) for t in (last0.get('eliminated_teams') or ())}
+        if 0 in elim_obs:
+            return False
+        if 1 in elim_obs:
             return True
         if self._work_dir is not None:
             elim = parse_eliminated_teams(self._work_dir / 'infolog.txt')
@@ -330,8 +336,7 @@ class BarEnv(_GymBase):
                 return False
             if 1 in elim:
                 return True
-        last0 = self._last_obs.get(0)
-        if terminated and last0 is not None:
+        if terminated and last0:
             own_alive = any(u.get('rel') == 0 for u in last0.get('units', ()))
             if not own_alive and int(last0.get('frame', 0)) > 300:
                 return False
@@ -471,7 +476,11 @@ class BarEnv(_GymBase):
         else:
             frame = int(obs0.get('frame', 0))
             own_units = sum(1 for u in obs0.get('units', ()) if u.get('rel') == 0)
-            if own_units == 0 and frame - self._round_start_frame > 300:
+            elim_obs = {int(t) for t in (obs0.get('eliminated_teams') or ())}
+            if not self.config.in_place_reset and (0 in elim_obs or 1 in elim_obs or obs0.get('game_over')):
+                terminated = True
+                stop_reason = 'team_eliminated' if 0 in elim_obs else ('enemy_eliminated' if 1 in elim_obs else 'game_ended')
+            elif own_units == 0 and frame - self._round_start_frame > 300:
                 terminated = True
                 stop_reason = 'no_units_left'
             elif self.config.max_frames > 0 and (frame - self._round_start_frame) >= self.config.max_frames:
@@ -479,20 +488,8 @@ class BarEnv(_GymBase):
                 stop_reason = 'cap'
 
         if (terminated or truncated) and not self.config.in_place_reset:
-            # Tell the AI to stop blocking and tear down cleanly when episode completes
-            if 0 in self._seats and not terminated:
-                try:
-                    send_message(self._seats[0], {'type': 'act', 'seq': int(obs0.get('seq', 0)), 'orders': [], 'quit': True})
-                except OSError:
-                    pass
-                self._close_seat(0)
-            if self.selfplay and 1 in self._seats:
-                try:
-                    send_message(self._seats[1], {'type': 'act', 'seq': int((obs1 or {}).get('seq', 0)), 'orders': [], 'quit': True})
-                except OSError:
-                    pass
-                self._close_seat(1)
-            self._running = False
+            # Stop spring-headless BEFORE resolving outcome so Linux flushes infolog.txt to disk
+            self._stop_process()
 
         won = self._resolve_outcome(terminated, truncated) if (terminated or truncated) else None
         info = {
@@ -509,7 +506,7 @@ class BarEnv(_GymBase):
             return {0: obs0, 1: obs1 or dict(self._last_obs.get(1, {}))}, reward, terminated, truncated, info  # type: ignore[return-value]
         return obs0, reward, terminated, truncated, info
 
-    def _teardown_engine(self) -> None:
+    def _stop_process(self) -> None:
         self._running = False
         for team in list(self._seats):
             try:
@@ -535,6 +532,9 @@ class BarEnv(_GymBase):
             except OSError:
                 pass
             self._stdout_file = None
+
+    def _teardown_engine(self) -> None:
+        self._stop_process()
         if self._work_dir is not None:
             if self.config.archive_cache:
                 promote_archive_cache(self.config.archive_cache, self._work_dir)

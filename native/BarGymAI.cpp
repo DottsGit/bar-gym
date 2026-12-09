@@ -523,6 +523,11 @@ struct GymBot {
     std::vector<DamageEvent> damage_events;
     std::vector<FeedbackItem> feedback;
     std::vector<std::string> lua_messages;
+    std::vector<JsonValue> pending_orders;
+    std::vector<std::string> pending_lua_rules;
+    std::set<int> enemy_ai_seen;
+    std::set<int> eliminated_teams;
+    bool game_over = false;
 };
 
 std::map<int, GymBot> bots;
@@ -1240,6 +1245,24 @@ int on_init(int id, const SInitEvent* event) {
 int on_update(GymBot& b, int id, int frame) {
     if (!b.connected || b.closing || b.sock == INVALID_SOCK) return 0;
     if (frame <= 0) return 0;
+
+    // Execute any deferred multi-seat commands strictly inside this AI's own EVENT_UPDATE callback
+    // (Recoil drops Engine_handleCommand(id0, ...) when invoked during id1's EVENT_UPDATE).
+    if (!b.pending_orders.empty()) {
+        auto orders = std::move(b.pending_orders);
+        b.pending_orders.clear();
+        for (const auto& ord : orders) {
+            execute_order(b, id, frame, ord);
+        }
+    }
+    if (!b.pending_lua_rules.empty()) {
+        auto rules = std::move(b.pending_lua_rules);
+        b.pending_lua_rules.clear();
+        for (const auto& m : rules) {
+            execute_lua_rules(b, id, m);
+        }
+    }
+
     if (b.last_obs_frame >= 0 && frame - b.last_obs_frame < b.cadence) return 0;
 
     b.last_obs_frame = frame;
@@ -1391,6 +1414,24 @@ int on_update(GymBot& b, int id, int frame) {
     w.raw(']');
     b.feedback.clear();
 
+    // Track enemy AI controller liveness: when an enemy AI team dies, Recoil releases its AI and
+    // Team_hasAIController flips true -> false immediately on that frame (even before infolog flushes).
+    if (frame >= 30) {
+        for (const auto& tm : b.teams) {
+            if (tm.ally == b.ally) continue;
+            bool has_ai = cb->Team_hasAIController(id, tm.team);
+            if (has_ai) {
+                b.enemy_ai_seen.insert(tm.team);
+            } else if (b.enemy_ai_seen.count(tm.team)) {
+                b.eliminated_teams.insert(tm.team);
+            }
+        }
+    }
+    if (cb->Game_getRulesParamFloat(id, "gameOver", 0.0f) > 0.0f ||
+        cb->Game_getRulesParamFloat(id, "isGameOver", 0.0f) > 0.0f) {
+        b.game_over = true;
+    }
+
     // Synced LuaRules messages / responses since previous observation
     w.key("lua_messages", true);
     w.raw('[');
@@ -1400,6 +1441,20 @@ int on_update(GymBot& b, int id, int frame) {
     }
     w.raw(']');
     b.lua_messages.clear();
+
+    w.key("eliminated_teams", true);
+    w.raw('[');
+    {
+        bool first_elim = true;
+        for (int et : b.eliminated_teams) {
+            if (!first_elim) w.raw(',');
+            first_elim = false;
+            w.int_val(et);
+        }
+    }
+    w.raw(']');
+    w.key("game_over", true);
+    w.bool_val(b.game_over);
 
     w.raw('}');
 
@@ -1447,15 +1502,26 @@ int on_update(GymBot& b, int id, int frame) {
             bot.cadence = std::max(1, v_cad->as_int(bot.cadence));
         }
 
+        const bool defer_exec = (bots.size() > 1);
         if (const auto* v_orders = reply.get("orders"); v_orders && v_orders->type == JsonValue::Array) {
             for (const auto& ord : v_orders->arr) {
-                if (ord.type == JsonValue::Object) execute_order(bot, bid, frame, ord);
+                if (ord.type != JsonValue::Object) continue;
+                if (defer_exec) {
+                    bot.pending_orders.push_back(ord);
+                } else {
+                    execute_order(bot, bid, frame, ord);
+                }
             }
         }
 
         if (const auto* v_rules = reply.get("lua_rules"); v_rules && v_rules->type == JsonValue::Array) {
             for (const auto& m : v_rules->arr) {
-                if (m.type == JsonValue::String && !m.s.empty()) execute_lua_rules(bot, bid, m.s);
+                if (m.type != JsonValue::String || m.s.empty()) continue;
+                if (defer_exec && bid != id) {
+                    bot.pending_lua_rules.push_back(m.s);
+                } else {
+                    execute_lua_rules(bot, bid, m.s);
+                }
             }
         }
 
@@ -1570,6 +1636,25 @@ extern "C" EXPORT(int) handleEvent(int id, int topic, const void* data) {
             const auto* ev = static_cast<const SEnemyDestroyedEvent*>(data);
             b.units_killed++;
             if (ev) b.headings.erase(ev->enemy);
+            return 0;
+        }
+        case EVENT_MESSAGE: {
+            const auto* ev = static_cast<const SMessageEvent*>(data);
+            if (ev && ev->message && ev->message[0] != '\0') {
+                std::string msg(ev->message);
+                if (msg.find("is no more") != std::string::npos) {
+                    size_t pos = msg.find("Team");
+                    if (pos != std::string::npos && pos + 4 < msg.size() &&
+                        std::isdigit(static_cast<unsigned char>(msg[pos + 4]))) {
+                        int tid = std::atoi(msg.c_str() + pos + 4);
+                        b.eliminated_teams.insert(tid);
+                    }
+                }
+                std::string low = to_lower(msg);
+                if (low.find("game over") != std::string::npos || low.find("gameover") != std::string::npos) {
+                    b.game_over = true;
+                }
+            }
             return 0;
         }
         case EVENT_LUA_MESSAGE: {

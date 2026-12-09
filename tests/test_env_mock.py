@@ -52,12 +52,13 @@ def test_parse_eliminated_teams(tmp_path: Path):
     assert parse_eliminated_teams(infolog) == {1}
 
 
-def _make_fake_popen(frames_to_play=3, kill_team0=False):
+def _make_fake_popen(frames_to_play=3, kill_team0=False, eliminate_team1_at=None, flush_infolog_on_exit=None):
     class FakeProc:
         pid = 99999
 
         def __init__(self, cmd, **kwargs):
             script_path = Path(cmd[-1])
+            self._work_dir = script_path.parent
             script_txt = script_path.read_text(encoding='utf-8')
             import re
 
@@ -83,6 +84,7 @@ def _make_fake_popen(frames_to_play=3, kill_team0=False):
                 welcome = recv_message(s)
                 assert welcome['type'] == 'welcome'
                 for k in range(1, frames_to_play + 1):
+                    elim = [1] if (eliminate_team1_at is not None and k >= eliminate_team1_at) else []
                     send_message(
                         s,
                         {
@@ -98,6 +100,8 @@ def _make_fake_popen(frames_to_play=3, kill_team0=False):
                             'units': [{'id': 1, 'def': 1, 'team': 0, 'rel': 0, 'x': 100, 'y': 0, 'z': 100}],
                             'feedback': [],
                             'damage': [],
+                            'eliminated_teams': elim,
+                            'game_over': bool(elim),
                         },
                     )
                     act = recv_message(s)
@@ -106,12 +110,16 @@ def _make_fake_popen(frames_to_play=3, kill_team0=False):
                         break
                 if kill_team0:
                     send_message(s, {'type': 'done', 'reason': 2, 'frame': frames_to_play * 15, 'team': 0})
+            if flush_infolog_on_exit:
+                (self._work_dir / 'infolog.txt').write_text(flush_infolog_on_exit, encoding='utf-8')
             self._done.set()
 
         def poll(self):
             return 0 if self._done.is_set() else None
 
         def terminate(self):
+            if flush_infolog_on_exit:
+                (self._work_dir / 'infolog.txt').write_text(flush_infolog_on_exit, encoding='utf-8')
             self._done.set()
 
         def kill(self):
@@ -156,3 +164,34 @@ def test_bar_env_lifecycle_and_sync_vec(tmp_path: Path):
             assert not terms[0]
             _, rews, terms, truncs, infos = vec.step([[]])
             assert terms[0] and infos[0]['won'] is False and rews[0] == -1.0
+
+
+def test_enemy_elimination_terminates_immediately_and_flushes_infolog(tmp_path: Path):
+    fake_exe = tmp_path / 'spring-headless.exe'
+    fake_exe.write_bytes(b'')
+    fake_dll = tmp_path / 'SkirmishAI.dll'
+    fake_dll.write_bytes(b'')
+    cfg = BarGymConfig(engine=fake_exe, game_data=tmp_path, library=fake_dll, max_frames=900, cadence=15)
+
+    # 1. C++ obs reports eliminated_teams=[1] on frame 30 -> terminates immediately with won=True, reward=+1.0
+    with patch('bar_gym.env.subprocess.Popen', side_effect=_make_fake_popen(frames_to_play=20, eliminate_team1_at=2)):
+        with BarEnv(cfg) as env:
+            obs, _ = env.reset(seed=2)
+            assert obs['frame'] == 15
+            obs, rew, term, trunc, info = env.step([])
+            assert term and not trunc
+            assert info['stop'] == 'enemy_eliminated'
+            assert info['won'] is True and rew == 1.0
+
+    # 2. Buffered Linux infolog written only when process terminates is still read before _resolve_outcome
+    cfg_cap = BarGymConfig(engine=fake_exe, game_data=tmp_path, library=fake_dll, max_frames=30, cadence=15)
+    with patch(
+        'bar_gym.env.subprocess.Popen',
+        side_effect=_make_fake_popen(frames_to_play=5, flush_infolog_on_exit='[t=00:00:25] Team1 (BARb easy) is no more\n'),
+    ):
+        with BarEnv(cfg_cap) as env:
+            env.reset(seed=3)
+            _, rew, term, trunc, info = env.step([])
+            assert trunc and not term
+            assert info['won'] is True and rew == 1.0
+
