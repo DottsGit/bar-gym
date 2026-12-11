@@ -195,3 +195,15 @@ def test_enemy_elimination_terminates_immediately_and_flushes_infolog(tmp_path: 
             assert trunc and not term
             assert info['won'] is True and rew == 1.0
 
+
+def test_random_start_positions_sets_startpos_type_1(tmp_path):
+    from bar_gym.config import render_start_script
+
+    cfg_fixed = BarGymConfig(engine=tmp_path, game_data=tmp_path)
+    assert 'StartPosType=0;' in render_start_script(cfg_fixed, gym_port=9999, gym_token='t', seed=42)
+
+    cfg_rand = BarGymConfig(engine=tmp_path, game_data=tmp_path, random_start_positions=True)
+    script = render_start_script(cfg_rand, gym_port=9999, gym_token='t', seed=42)
+    assert 'StartPosType=1;' in script and 'randomseed=42;' in script
+
+

@@ -85,6 +85,8 @@ class BarGymConfig:
     # Optional in-place reset mode (for neverend / squad-arena LuaRules gadgets):
     in_place_reset: bool = False
     reset_lua_rules_msg: str | None = None
+    # When True (1v1 duels), emit StartPosType=1 so Recoil randomizes start boxes via randomseed (~50/50 side swap)
+    random_start_positions: bool = False
 
     def spring_datadir(self) -> str:
         if isinstance(self.game_data, (str, Path)):
@@ -305,7 +307,7 @@ def render_start_script(
             f'[TEAM1]{{TeamLeader=0;AllyTeam=1;Side={cfg.sides[1]};RGBColor=1 0.2 0.2;}}'
         )
         ally_section = '[ALLYTEAM0]{NumAllies=0;}\n[ALLYTEAM1]{NumAllies=0;}'
-        startpos = 0
+        startpos = 1 if cfg.random_start_positions else 0
         num_users = 2
 
     modopts: dict[str, Any] = {'MaxSpeed': cfg.speed, 'MinSpeed': cfg.speed}
