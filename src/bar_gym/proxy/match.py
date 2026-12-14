@@ -37,6 +37,7 @@ from bar_gym.proxy.sim import (
 
 # Spring standard command IDs used by BAR / LivePolicy / Praetor
 CMD_STOP = 0
+CMD_WAIT = 5
 CMD_MOVE = 10
 CMD_PATROL = 15
 CMD_FIGHT = 16
@@ -44,7 +45,11 @@ CMD_ATTACK = 20
 CMD_GUARD = 25
 CMD_REPAIR = 40
 CMD_RECLAIM = 90
+CMD_MANUALFIRE = 105
+CMD_RESTORE = 110
+CMD_REPEAT = 115
 CMD_SET_TARGET = 34923
+CMD_CANCEL_TARGET = 34924
 
 # Converter efficiency constants matching BAR LuaRules gadget (energy_conversion.lua)
 _CONVERTER_SPEC: dict[str, tuple[float, float]] = {
@@ -116,10 +121,20 @@ class ProxyMapData:
     wind_min: float = 4.0
     wind_max: float = 16.0
     tidal: float = 10.0
+    starts: list[tuple[float, float]] = field(default_factory=list)
 
     def start_positions(self, seed: int = 0, swapped: bool = False) -> tuple[tuple[float, float], tuple[float, float]]:
         mx, mz = self.map_size
         rng = random.Random(seed)
+        if len(self.starts) >= 2:
+            # Exact real-Spring start boxes with tiny +/-24 elmo jitter matching StartPosType=1
+            jx0, jz0 = rng.uniform(-24.0, 24.0), rng.uniform(-24.0, 24.0)
+            jx1, jz1 = rng.uniform(-24.0, 24.0), rng.uniform(-24.0, 24.0)
+            p0 = (max(128.0, min(mx - 128.0, self.starts[0][0] + jx0)),
+                  max(128.0, min(mz - 128.0, self.starts[0][1] + jz0)))
+            p1 = (max(128.0, min(mx - 128.0, self.starts[1][0] + jx1)),
+                  max(128.0, min(mz - 128.0, self.starts[1][1] + jz1)))
+            return (p1, p0) if swapped else (p0, p1)
         if mx >= mz:
             # West vs East duel spawns
             sx0 = mx * 0.14 + rng.uniform(-120.0, 120.0)
@@ -154,33 +169,30 @@ class ProxyMapData:
 
 
 def load_proxy_map(map_name: str, maps_json: str | Path | None = None) -> ProxyMapData:
-    """Load exact BAR map metal spots & wind/tidal from ``proxy_maps.json`` (or synthetic fallback)."""
+    """Load exact BAR map metal spots, start positions & wind/tidal from ``proxy_maps.json`` (or synthetic fallback)."""
+    def _from_entry(d: dict[str, Any], fallback_name: str) -> ProxyMapData:
+        raw_starts = d.get('start_positions') or []
+        starts = [(float(p[0]), float(p[1])) for p in raw_starts if isinstance(p, (list, tuple)) and len(p) >= 2]
+        return ProxyMapData(
+            name=str(d.get('map', fallback_name)),
+            map_size=(float(d['map_size'][0]), float(d['map_size'][1])),
+            metal=list(d['metal']),
+            wind_min=float(d.get('wind_min', 4.0)),
+            wind_max=float(d.get('wind_max', 16.0)),
+            tidal=float(d.get('tidal', 10.0)),
+            starts=starts,
+        )
+
     if maps_json is not None:
         p = Path(maps_json)
         if p.is_file():
             data = json.loads(p.read_text(encoding='utf-8'))
             if map_name in data:
-                d = data[map_name]
-                return ProxyMapData(
-                    name=str(d.get('map', map_name)),
-                    map_size=(float(d['map_size'][0]), float(d['map_size'][1])),
-                    metal=list(d['metal']),
-                    wind_min=float(d.get('wind_min', 4.0)),
-                    wind_max=float(d.get('wind_max', 16.0)),
-                    tidal=float(d.get('tidal', 10.0)),
-                )
-            # Case-insensitive fallback match
+                return _from_entry(data[map_name], map_name)
             low = map_name.lower()
             for k, d in data.items():
                 if k.lower() == low:
-                    return ProxyMapData(
-                        name=str(d.get('map', k)),
-                        map_size=(float(d['map_size'][0]), float(d['map_size'][1])),
-                        metal=list(d['metal']),
-                        wind_min=float(d.get('wind_min', 4.0)),
-                        wind_max=float(d.get('wind_max', 16.0)),
-                        tidal=float(d.get('tidal', 10.0)),
-                    )
+                    return _from_entry(d, k)
     return ProxyMapData.synthetic(name=map_name)
 
 
@@ -207,12 +219,17 @@ class _UnitState:
     # Constructor order queue: list of (cmd, def_name, x, z, target_uid)
     con_queue: list[tuple[int, str, float, float, int]] = field(default_factory=list)
     active_proj_uid: int = -1  # building UID currently being built/repaired
-    # Factory production queue: list of def_name + current progress [0..1]
+    # Factory production queue: list of def_name + live unfinished unit UID on pad
     fac_queue: list[str] = field(default_factory=list)
     fac_prog: float = 0.0
     fac_repeat: bool = False
+    active_unit_uid: int = -1  # live unfinished unit currently being built on factory pad
     rally_x: float = 0.0
     rally_z: float = 0.0
+    rally_cmd: int = 0
+    vx: float = 0.0
+    vz: float = 0.0
+    heading: int = 0
 
 
 @dataclass
@@ -564,7 +581,9 @@ class ProxyMatchEnv:
         self.name_to_engine_id: dict[str, int] = {}
         self.engine_id_to_name: dict[int, str] = {}
         self.defs_map: dict[int, dict[str, Any]] = {}
+        self._weapons_map: dict[int, dict[str, Any]] = {}
         self._build_opts_cache: dict[str, set[str]] = {}
+        self._unit_commands_cache: dict[str, list[int]] = {}
         self._build_defs_table()
 
         self.sim = GpuProxySim(
@@ -580,6 +599,7 @@ class ProxyMatchEnv:
 
         self.rng = random.Random(int(config.seed))
         self.frame: int = 0
+        self._seq: int = 0
         self.next_uid: int = 1
         self.units: dict[int, _UnitState] = {}
         self.wrecks: list[_Wreck] = []
@@ -588,12 +608,17 @@ class ProxyMatchEnv:
             [1000.0, 1000.0, 0.0, 0.0, 0.0, 1000.0, 1000.0, 0.0, 0.0, 0.0],
         ]
         self.wind: float = 0.5 * (self.map_data.wind_min + self.map_data.wind_max)
+        self._wind_target: float = self.wind
+        self._next_wind_frame: int = 450
         self.start_pos: list[tuple[float, float]] = [(512.0, 512.0), (4608.0, 4608.0)]
         self.stats: list[dict[str, float]] = [
-            {'damage_dealt': 0.0, 'damage_received': 0.0, 'units_killed': 0.0, 'units_lost': 0.0},
-            {'damage_dealt': 0.0, 'damage_received': 0.0, 'units_killed': 0.0, 'units_lost': 0.0},
+            {'dealt': 0.0, 'received': 0.0, 'killed': 0, 'died': 0},
+            {'dealt': 0.0, 'received': 0.0, 'killed': 0, 'died': 0},
         ]
         self.feedback: list[list[dict[str, Any]]] = [[], []]
+        self.damage_events: list[list[dict[str, Any]]] = [[], []]
+        self.dispatched: list[int] = [0, 0]
+        self.acknowledged: list[int] = [0, 0]
         self.opp_ai: MacroOpponentAI | None = None
         self.done: bool = False
         self.winner: int | None = None
@@ -606,6 +631,20 @@ class ProxyMatchEnv:
 
     def _build_defs_table(self) -> None:
         raw_weapons = self.raw_assets.get('weapons', {})
+        # Build weapons dict matching BarGymAI.cpp:write_map_info_json
+        for wid_idx, (wname, wd) in enumerate(raw_weapons.items(), start=1):
+            w_id = int(wd.get('id') or wid_idx)
+            dmg = float((wd.get('damages') or {}).get('default', 0.0))
+            self._weapons_map[w_id] = {
+                'name': wname,
+                'range': float(wd.get('range', 0.0)),
+                'type': str(wd.get('type', '')),
+                'high': int(wd.get('highTrajectory', 0) or 0),
+                'speed': float(wd.get('projectileSpeed', 0.0)),
+                'damage': dmg,
+                'reload': float(wd.get('reload', 0.0)),
+            }
+
         # Pass 1: assign deterministic engine IDs for every unit before resolving buildOptions
         next_fallback_id = 1
         for uname, ud in self.raw_units.items():
@@ -619,22 +658,42 @@ class ProxyMatchEnv:
             self.engine_id_to_name[did] = uname
             self._build_opts_cache[uname] = set(ud.get('buildOptions') or ())
 
-        # Pass 2: build LivePolicy-compatible UnitDef dict
+        # Pass 2: build BarGymAI.cpp / LivePolicy-compatible UnitDef dict + supported command lists
         for uname, ud in self.raw_units.items():
             did = self.name_to_engine_id[uname]
-            # Compute summary weapon list for LivePolicy / threat stats
+            # Compute weapon summary matching BarGymAI.cpp lines 734-747
             max_rng = 0.0
+            max_rel = 0.0
             dps_sum = 0.0
+            n_mounts = 0
             for m in ud.get('weapons') or ():
                 wd = raw_weapons.get(m.get('weapon', ''), {})
-                if wd.get('bogus') or wd.get('isShield') or str(wd.get('type', '')).lower() == 'dgun':
+                if wd.get('bogus') or wd.get('isShield'):
+                    continue
+                n_mounts += 1
+                if str(wd.get('type', '')).lower() == 'dgun':
                     continue
                 r = float(wd.get('range', 0.0))
+                rel_raw = float(wd.get('reload', 0.0))
                 max_rng = max(max_rng, r)
+                max_rel = max(max_rel, rel_raw)
                 d = float((wd.get('damages') or {}).get('default', 0.0))
                 sal = max(1.0, float(wd.get('salvoSize', 1)))
-                rel = max(0.05, float(wd.get('reload', 1.0)) + (sal - 1.0) * float(wd.get('salvoDelay', 0.0)))
+                rel = max(0.05, rel_raw + (sal - 1.0) * float(wd.get('salvoDelay', 0.0)))
                 dps_sum += d * sal * max(1.0, float(wd.get('projectiles', 1))) / rel
+            has_weapons = n_mounts > 0
+            b_opts_ids = [
+                int(self.name_to_engine_id[bn])
+                for bn in (ud.get('buildOptions') or ())
+                if bn in self.name_to_engine_id
+            ]
+            is_building = bool(ud.get('isBuilding', False))
+            is_factory = bool(ud.get('isFactory', False))
+            is_builder = bool(ud.get('isBuilder', False))
+            is_commander = bool(ud.get('isCommander', False))
+            can_move = bool(ud.get('canMove', False)) or (float(ud.get('speed', 0.0)) > 0.0) or bool(ud.get('canFly', False))
+            radar_r = int(round(float(ud.get('radarRadius', 0.0))))
+
             self.defs_map[did] = {
                 'id': did,
                 'name': uname,
@@ -648,12 +707,20 @@ class ProxyMatchEnv:
                 'speed': float(ud.get('speed', 0.0)),
                 'xsize': int(ud.get('xsize', 2)),
                 'zsize': int(ud.get('zsize', 2)),
-                'isBuilding': bool(ud.get('isBuilding', False)),
-                'isFactory': bool(ud.get('isFactory', False)),
-                'isBuilder': bool(ud.get('isBuilder', False)),
-                'isCommander': bool(ud.get('isCommander', False)),
-                'canMove': bool(ud.get('canMove', False)),
+                'isBuilding': is_building,
+                'isFactory': is_factory,
+                'isBuilder': is_builder,
+                'isCommander': is_commander,
+                'canMove': can_move,
                 'canFly': bool(ud.get('canFly', False)),
+                'canSubmerge': bool(ud.get('canSubmerge', False)),
+                'floatOnWater': bool(ud.get('floatOnWater', False)),
+                'weapons': has_weapons,
+                'weaponRange': max_rng,
+                'nominalDps': dps_sum,
+                'weaponReload': max_rel,
+                'maxWeaponRange': max_rng,
+                'dps': dps_sum,
                 'extractsMetal': float(ud.get('extractsMetal', 0.0)),
                 'energyMake': float(ud.get('energyMake', 0.0)),
                 'energyUpkeep': float(ud.get('energyUpkeep', 0.0)),
@@ -662,16 +729,31 @@ class ProxyMatchEnv:
                 'metalStorage': float(ud.get('metalStorage', 0.0)),
                 'energyStorage': float(ud.get('energyStorage', 0.0)),
                 'sightDistance': float(ud.get('losRadius', 400.0)),
-                'radarDistance': float(ud.get('radarRadius', 0.0)),
-                'techLevel': int(ud.get('techLevel', 1)),
-                'maxWeaponRange': max_rng,
-                'dps': dps_sum,
-                'buildOptions': [
-                    int(self.name_to_engine_id[bn])
-                    for bn in (ud.get('buildOptions') or ())
-                    if bn in self.name_to_engine_id
-                ],
+                'radarRadius': radar_r,
+                'radarDistance': float(radar_r),
+                'sonarRadius': int(round(float(ud.get('sonarRadius', 0.0)))),
+                'techLevel': float(ud.get('techLevel', 1.0)),
+                'buildOptions': b_opts_ids,
             }
+
+            # Exact Spring Unit_getSupportedCommands list for LivePolicy legality masks
+            cmds: list[int] = [CMD_STOP, CMD_WAIT]
+            if is_factory:
+                cmds.extend([CMD_MOVE, CMD_PATROL, CMD_FIGHT, CMD_GUARD, CMD_REPEAT])
+                cmds.extend(-bid for bid in b_opts_ids)
+            else:
+                if can_move and not is_building:
+                    cmds.extend([CMD_MOVE, CMD_PATROL, CMD_FIGHT, CMD_GUARD])
+                if has_weapons:
+                    cmds.extend([CMD_ATTACK, CMD_SET_TARGET, CMD_CANCEL_TARGET])
+                if is_commander:
+                    cmds.append(CMD_MANUALFIRE)
+                if is_builder:
+                    if CMD_GUARD not in cmds:
+                        cmds.append(CMD_GUARD)
+                    cmds.extend([CMD_REPAIR, CMD_RECLAIM, CMD_RESTORE])
+                    cmds.extend(-bid for bid in b_opts_ids)
+            self._unit_commands_cache[uname] = cmds
 
     def build_options_of(self, def_name: str) -> set[str]:
         return self._build_opts_cache.get(def_name, set())
@@ -708,7 +790,10 @@ class ProxyMatchEnv:
             'game_version': g_ver,
             'map': self.map_data.name,
             'map_size': list(self.map_data.map_size),
+            'gravity': 120.0,
+            'unit_stats_schema': 1,
             'defs': self.defs_map,
+            'weapons': self._weapons_map,
             'metal': metal_cells,
             'wind_min': self.map_data.wind_min,
             'wind_max': self.map_data.wind_max,
@@ -773,8 +858,7 @@ class ProxyMatchEnv:
         return u
 
     def _remove_unit(self, uid: int) -> None:
-        if uid in self.units:
-            del self.units[uid]
+        u_old = self.units.pop(uid, None)
         slot = self._uid_to_slot.pop(uid, None)
         if slot is not None:
             self.sim.alive[0, slot] = False
@@ -782,6 +866,48 @@ class ProxyMatchEnv:
             self.sim.pending_dmg[0, :, slot] = 0.0
             self._free_slots.append(slot)
             self._stats_dirty = True
+        if u_old is not None and u_old.active_unit_uid >= 0:
+            child_uid = u_old.active_unit_uid
+            u_old.active_unit_uid = -1
+            child = self.units.get(child_uid)
+            if child is not None and child.build < 1.0:
+                self._remove_unit(child_uid)
+
+    def _find_clear_build_site(self, bname: str, tx: float, tz: float) -> tuple[float, float]:
+        """Lightweight Map_findClosestBuildSite: nudge overlapping non-extractor buildings onto a free spot."""
+        ud = self.raw_units.get(bname, {})
+        rad = max(16.0, 0.5 * max(int(ud.get('xsize', 4)), int(ud.get('zsize', 4))) * 8.0)
+        mx, mz = self.map_data.map_size
+        bldgs: list[tuple[float, float, float]] = []
+        for o in self.units.values():
+            oud = self.raw_units[o.def_name]
+            if oud.get('isBuilding'):
+                orad = max(16.0, 0.5 * max(int(oud.get('xsize', 4)), int(oud.get('zsize', 4))) * 8.0)
+                bldgs.append((o.x, o.z, orad))
+
+        def _free(cx: float, cz: float) -> bool:
+            if cx < 48.0 or cx > mx - 48.0 or cz < 48.0 or cz > mz - 48.0:
+                return False
+            for ox, oz, orad in bldgs:
+                min_d = (rad + orad) * 0.85
+                if (cx - ox) * (cx - ox) + (cz - oz) * (cz - oz) < min_d * min_d:
+                    return False
+            return True
+
+        tx = max(48.0, min(mx - 48.0, tx))
+        tz = max(48.0, min(mz - 48.0, tz))
+        if _free(tx, tz):
+            return tx, tz
+        step = max(32.0, rad * 1.4)
+        for ring in range(1, 7):
+            r = ring * step
+            for k in range(8 * ring):
+                ang = (2.0 * math.pi * k) / (8 * ring)
+                cx = tx + math.cos(ang) * r
+                cz = tz + math.sin(ang) * r
+                if _free(cx, cz):
+                    return cx, cz
+        return tx, tz
 
     def _nearest_spot(self, x: float, z: float, max_dist: float = 150.0) -> tuple[int, float, float]:
         best_i, best_d = -1, max_dist
@@ -808,62 +934,117 @@ class ProxyMatchEnv:
             params = o.get('params') or []
             mode = o.get('mode', 'none')
             ok_any = False
+            placed_site: list[float] | None = None
 
             for uid in o['units']:
                 u = self.units.get(int(uid))
-                if u is None or u.team != team or u.build < 1.0:
+                if u is None or u.team != team:
                     continue
                 ud = self.raw_units[u.def_name]
+                is_fac = bool(ud.get('isFactory'))
+                # In BAR/Spring, factories accept build queue & rally orders even while under construction (build < 1.0)
+                if u.build < 1.0 and not is_fac:
+                    continue
                 if cmd < 0:
                     bname = self.engine_id_to_name.get(-cmd)
                     if not bname or bname not in self._build_opts_cache.get(u.def_name, ()):
                         continue
-                    if ud.get('isFactory'):
-                        # Cancel/remove when right-click/cancel options set (16, 48, 128, 160)
-                        if opts & (16 | 128):
-                            for _ in range(rep):
+                    if is_fac:
+                        # Exact Spring/BarGymAI factory options:
+                        #   16 (RIGHT) / 48 (RIGHT|SHIFT): cancel 1 / 5
+                        #   128 (ALT) / 160 (ALT|SHIFT): priority insert 1 / 5 at front
+                        #   0 / 32 (SHIFT): append 1 / 5
+                        mult = 5 if (opts & 32) else 1
+                        qty = min(rep * mult, 40)
+                        if opts & 16:
+                            for _ in range(qty):
                                 if bname in u.fac_queue:
                                     idx_r = len(u.fac_queue) - 1 - u.fac_queue[::-1].index(bname)
                                     u.fac_queue.pop(idx_r)
                                     if idx_r == 0:
                                         u.fac_prog = 0.0
-                        else:
-                            for _ in range(min(rep, 20)):
+                                        if u.active_unit_uid >= 0:
+                                            cuid = u.active_unit_uid
+                                            u.active_unit_uid = -1
+                                            if cuid in self.units and self.units[cuid].build < 1.0:
+                                                self._remove_unit(cuid)
+                        elif opts & 128:
+                            # Insert right after active item (or at 0 if idle/not started)
+                            ins_pos = 1 if (u.fac_queue and u.fac_prog > 0.01) else 0
+                            for _ in range(qty):
                                 if len(u.fac_queue) < 40:
-                                    if opts & 1:  # INSERT_AFTER / priority front
-                                        u.fac_queue.insert(0, bname)
-                                    else:
-                                        u.fac_queue.append(bname)
+                                    u.fac_queue.insert(ins_pos, bname)
+                        else:
+                            for _ in range(qty):
+                                if len(u.fac_queue) < 40:
+                                    u.fac_queue.append(bname)
                         ok_any = True
                     elif ud.get('isBuilder') and len(params) >= 2:
                         tx = float(params[0])
                         tz = float(params[2] if len(params) >= 3 else params[1])
-                        if not (opts & 32):  # non-shift replaces current build queue
+                        if float(self.raw_units.get(bname, {}).get('extractsMetal', 0.0)) > 0.0:
+                            si, sx, sz = self._nearest_spot(tx, tz, max_dist=150.0)
+                            if si >= 0:
+                                tx, tz = sx, sz
+                        placed_site = [round(tx, 1), round(tz, 1)]
+                        item = (cmd, bname, tx, tz, -1)
+                        if opts == 1:
+                            # BarGymAI INSERT_AFTER: insert right after currently active build/head order without cancelling it!
+                            if u.active_proj_uid >= 0:
+                                u.con_queue.insert(0, item)
+                            elif u.con_queue:
+                                u.con_queue.insert(1, item)
+                            else:
+                                u.con_queue.append(item)
+                                u.cmd, u.p1, u.p2, u.p3 = cmd, tx, 0.0, tz
+                                u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
+                        elif opts & 32:
+                            # SHIFT: append to queue without cancelling current build
+                            u.con_queue.append(item)
+                            if u.active_proj_uid < 0 and len(u.con_queue) == 1:
+                                u.cmd, u.p1, u.p2, u.p3 = cmd, tx, 0.0, tz
+                                u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
+                        else:
+                            # Plain replace: clear queue and start this build now
                             u.con_queue.clear()
                             u.active_proj_uid = -1
-                        if opts & 1:
-                            u.con_queue.insert(0, (cmd, bname, tx, tz, -1))
-                        else:
-                            u.con_queue.append((cmd, bname, tx, tz, -1))
-                        u.cmd, u.p1, u.p2, u.p3 = cmd, tx, 0.0, tz
-                        u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
+                            u.con_queue.append(item)
+                            u.cmd, u.p1, u.p2, u.p3 = cmd, tx, 0.0, tz
+                            u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
                         ok_any = True
                 elif cmd == CMD_STOP:
-                    u.con_queue.clear()
-                    u.active_proj_uid = -1
-                    u.cmd = 0
-                    u.stance = STANCE_HOLD
-                    u.order_x, u.order_z = u.x, u.z
+                    if is_fac:
+                        u.fac_queue.clear()
+                        u.fac_prog = 0.0
+                        if u.active_unit_uid >= 0:
+                            cuid = u.active_unit_uid
+                            u.active_unit_uid = -1
+                            if cuid in self.units and self.units[cuid].build < 1.0:
+                                self._remove_unit(cuid)
+                    else:
+                        u.con_queue.clear()
+                        u.active_proj_uid = -1
+                        u.cmd = 0
+                        u.p1 = u.p2 = u.p3 = 0.0
+                        u.stance = STANCE_HOLD
+                        u.order_x, u.order_z = u.x, u.z
                     ok_any = True
-                elif cmd in (CMD_MOVE, CMD_FIGHT, CMD_PATROL, CMD_ATTACK):
-                    if ud.get('isFactory') and len(params) >= 2:
+                elif cmd == CMD_WAIT:
+                    ok_any = True
+                elif cmd == CMD_REPEAT and is_fac:
+                    u.fac_repeat = bool(params and float(params[0]) != 0.0)
+                    ok_any = True
+                elif cmd in (CMD_MOVE, CMD_FIGHT, CMD_PATROL, CMD_ATTACK, CMD_MANUALFIRE):
+                    if is_fac and len(params) >= 2:
                         u.rally_x = float(params[0])
                         u.rally_z = float(params[2] if len(params) >= 3 else params[1])
+                        u.rally_cmd = cmd
                         ok_any = True
                         continue
                     if not ud.get('isBuilding'):
-                        u.con_queue.clear()
-                        u.active_proj_uid = -1
+                        if not (opts & 32):
+                            u.con_queue.clear()
+                            u.active_proj_uid = -1
                         if mode == 'unit' and params:
                             tgt = self.units.get(int(params[0]))
                             if tgt is not None:
@@ -882,34 +1063,56 @@ class ProxyMatchEnv:
                 elif cmd in (CMD_GUARD, CMD_REPAIR) and params:
                     tgt = self.units.get(int(params[0]))
                     if tgt is not None and tgt.team == team:
-                        u.con_queue.clear()
-                        u.active_proj_uid = -1
+                        if not (opts & 32):
+                            u.con_queue.clear()
+                            u.active_proj_uid = -1
                         u.con_queue.append((cmd, '', tgt.x, tgt.z, tgt.uid))
-                        u.cmd, u.p1 = cmd, float(tgt.uid)
-                        u.stance, u.order_x, u.order_z = STANCE_MOVE, tgt.x, tgt.z
+                        if u.active_proj_uid < 0 and len(u.con_queue) == 1:
+                            u.cmd, u.p1 = cmd, float(tgt.uid)
+                            u.stance, u.order_x, u.order_z = STANCE_MOVE, tgt.x, tgt.z
                         ok_any = True
                 elif cmd == CMD_RECLAIM:
                     tx = float(params[0]) if len(params) >= 2 else u.x
                     tz = float(params[2] if len(params) >= 3 else (params[1] if len(params) >= 2 else u.z))
-                    u.con_queue.clear()
+                    if not (opts & 32):
+                        u.con_queue.clear()
+                        u.active_proj_uid = -1
                     u.con_queue.append((CMD_RECLAIM, '', tx, tz, -1))
-                    u.cmd, u.p1, u.p3 = CMD_RECLAIM, tx, tz
-                    u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
+                    if u.active_proj_uid < 0 and len(u.con_queue) == 1:
+                        u.cmd, u.p1, u.p3 = CMD_RECLAIM, tx, tz
+                        u.stance, u.order_x, u.order_z = STANCE_MOVE, tx, tz
                     ok_any = True
                 elif cmd == CMD_SET_TARGET and params:
                     tgt = self.units.get(int(params[0]))
                     if tgt is not None:
                         u.cmd, u.p1 = cmd, float(tgt.uid)
                         ok_any = True
+                elif cmd == CMD_CANCEL_TARGET:
+                    if u.cmd == CMD_SET_TARGET:
+                        u.cmd = 0
+                        u.p1 = 0.0
+                    ok_any = True
 
-            fb_list.append({'id': oid, 'status': 'ok' if ok_any else 'rejected', 'reason': '' if ok_any else 'invalid'})
+            if ok_any:
+                self.dispatched[team] += 1
+                self.acknowledged[team] += 1
+                fb: dict[str, Any] = {'id': oid, 'status': 'dispatched', 'reason': 'sent_to_engine', 'frame': self.frame}
+                if placed_site is not None:
+                    fb['site'] = placed_site
+                fb_list.append(fb)
+            else:
+                fb_list.append({'id': oid, 'status': 'rejected', 'reason': 'invalid', 'frame': self.frame})
 
     def _step_economy_and_production(self, dt: float) -> None:
         """Advance exact BAR resource generation, construction, nano assist, factory queues, and stall math."""
-        # Smooth wind drift within [wind_min, wind_max]
+        # Spring wind cycle: pick a new uniform target in [wind_min, wind_max] every ~15s (450 frames) and smoothly lerp
         w_lo, w_hi = self.map_data.wind_min, self.map_data.wind_max
         if w_hi > w_lo:
-            self.wind = max(w_lo, min(w_hi, self.wind + self.rng.uniform(-0.35, 0.35) * dt))
+            if self.frame >= self._next_wind_frame:
+                self._wind_target = self.rng.uniform(w_lo, w_hi)
+                self._next_wind_frame = self.frame + 450
+            alpha = min(1.0, dt * 0.35)
+            self.wind = max(w_lo, min(w_hi, self.wind + (self._wind_target - self.wind) * alpha))
 
         # Index buildings & units by team
         by_team: list[list[_UnitState]] = [[], []]
@@ -971,11 +1174,35 @@ class ProxyMatchEnv:
             fac_bp: dict[int, float] = {}    # target factory uid -> total buildSpeed
             reclaim_m = 0.0
 
-            unfinished = [u for u in t_units if u.build < 1.0]
+            unfinished = [u for u in t_units if u.build < 1.0 and self.raw_units[u.def_name].get('isBuilding')]
             factories_active = [u for u in t_units if u.build >= 1.0 and self.raw_units[u.def_name].get('isFactory') and u.fac_queue]
 
+            # Ensure every active factory has its live unfinished unit spawned on the pad (matching real Spring!)
             for f in factories_active:
                 fac_bp[f.uid] = fac_bp.get(f.uid, 0.0) + max(1.0, float(self.raw_units[f.def_name].get('buildSpeed', 150.0)))
+                child = self.units.get(f.active_unit_uid) if f.active_unit_uid >= 0 else None
+                if child is None or child.build >= 1.0 or child.def_name != f.fac_queue[0]:
+                    if child is not None and child.build < 1.0:
+                        self._remove_unit(child.uid)
+                    bname0 = f.fac_queue[0]
+                    if bname0 in self.raw_units:
+                        child = self._spawn_unit(bname0, t, f.x, f.z, build=0.01)
+                        if child is not None:
+                            child.stance = STANCE_HOLD
+                            f.active_unit_uid = child.uid
+                            f.fac_prog = 0.01
+
+            # Clear arrived MOVE/FIGHT/PATROL commands on ALL mobile units (builders AND combat units!)
+            for u in t_units:
+                if u.build < 1.0:
+                    continue
+                ud = self.raw_units[u.def_name]
+                if not ud.get('isBuilding') and u.cmd in (CMD_MOVE, CMD_FIGHT, CMD_PATROL) and not u.con_queue:
+                    if math.hypot(u.order_x - u.x, u.order_z - u.z) <= 48.0:
+                        u.cmd = 0
+                        u.p1 = u.p2 = u.p3 = 0.0
+                        if u.stance == STANCE_MOVE:
+                            u.stance = STANCE_HOLD
 
             # Nano turrets (stationary builders) automatically assist unfinished buildings, then active factories
             for u in t_units:
@@ -987,18 +1214,18 @@ class ProxyMatchEnv:
                 bp = float(ud.get('buildSpeed', 0.0))
                 if bp <= 0.0:
                     continue
-                bdist = max(160.0, float(ud.get('buildDistance', 160.0)))
+                bdist = max(128.0, float(ud.get('buildDistance', 128.0)))
 
                 if ud.get('isBuilding'):  # Nano turret
                     assisted = False
                     for proj in unfinished:
-                        if math.hypot(proj.x - u.x, proj.z - u.z) <= bdist + 40.0:
+                        if math.hypot(proj.x - u.x, proj.z - u.z) <= bdist + 32.0:
                             bldg_bp[proj.uid] = bldg_bp.get(proj.uid, 0.0) + bp
                             assisted = True
                             break
                     if not assisted:
                         for f in factories_active:
-                            if math.hypot(f.x - u.x, f.z - u.z) <= bdist + 80.0:
+                            if math.hypot(f.x - u.x, f.z - u.z) <= bdist + 64.0:
                                 fac_bp[f.uid] = fac_bp.get(f.uid, 0.0) + bp
                                 assisted = True
                                 break
@@ -1010,9 +1237,17 @@ class ProxyMatchEnv:
                     proj = self.units.get(u.active_proj_uid)
                     if proj is None or proj.build >= 1.0 or proj.team != t:
                         u.active_proj_uid = -1
+                        if not u.con_queue:
+                            u.cmd = 0
+                            u.p1 = u.p2 = u.p3 = 0.0
+                            u.stance = STANCE_HOLD
+                            u.order_x, u.order_z = u.x, u.z
                     else:
+                        u.cmd, u.p1, u.p2, u.p3 = -proj.def_id, proj.x, 0.0, proj.z
+                        pud = self.raw_units[proj.def_name]
+                        prad = 0.5 * max(int(pud.get('xsize', 4)), int(pud.get('zsize', 4))) * 8.0
                         d_p = math.hypot(proj.x - u.x, proj.z - u.z)
-                        if d_p <= bdist + 48.0:
+                        if d_p <= bdist + prad + 16.0:
                             u.stance = STANCE_HOLD
                             bldg_bp[proj.uid] = bldg_bp.get(proj.uid, 0.0) + bp
                             continue
@@ -1033,20 +1268,52 @@ class ProxyMatchEnv:
                             # Check if spot already occupied by same-or-higher tier extractor
                             occ = [o for o in self.units.values() if o.spot_idx == spot_idx] if spot_idx >= 0 else []
                             if occ:
+                                # Assist own unfinished extractor on same spot instead of dropping!
+                                own_unfin = next((o for o in occ if o.team == t and o.build < 1.0 and o.def_name == bname), None)
+                                if own_unfin is not None:
+                                    u.con_queue.pop(0)
+                                    u.active_proj_uid = own_unfin.uid
+                                    u.cmd, u.p1, u.p3 = -own_unfin.def_id, own_unfin.x, own_unfin.z
+                                    if math.hypot(own_unfin.x - u.x, own_unfin.z - u.z) <= bdist + 32.0:
+                                        u.stance = STANCE_HOLD
+                                        bldg_bp[own_unfin.uid] = bldg_bp.get(own_unfin.uid, 0.0) + bp
+                                    else:
+                                        u.stance, u.order_x, u.order_z = STANCE_MOVE, own_unfin.x, own_unfin.z
+                                    continue
                                 is_moho = 'moho' in bname
                                 if any(o.team != t or (not is_moho) or ('moho' in o.def_name) for o in occ):
                                     u.con_queue.pop(0)
+                                    if not u.con_queue:
+                                        u.cmd = 0
+                                        u.p1 = u.p2 = u.p3 = 0.0
+                                        u.stance = STANCE_HOLD
                                     continue
                                 # Upgrading T1 mex -> T2 moho: reclaim/remove T1 mex once in build range
+                        u.cmd, u.p1, u.p2, u.p3 = qcmd, tx, 0.0, tz
+                        bud_q = self.raw_units.get(bname, {})
+                        brad = 0.5 * max(int(bud_q.get('xsize', 4)), int(bud_q.get('zsize', 4))) * 8.0
                         d_t = math.hypot(tx - u.x, tz - u.z)
-                        if d_t <= bdist + 48.0:
-                            if spot_idx >= 0 and 'moho' in bname:
-                                for old_uid in [o.uid for o in self.units.values() if o.spot_idx == spot_idx and o.team == t and 'moho' not in o.def_name]:
-                                    self._remove_unit(old_uid)
-                            proj = self._spawn_unit(bname, t, tx, tz, build=0.01, spot_idx=spot_idx)
+                        if d_t <= bdist + brad + 16.0:
+                            # If an own unfinished building of same type already sits here, assist it!
+                            existing = next(
+                                (o for o in unfinished if o.def_name == bname and math.hypot(o.x - tx, o.z - tz) <= 80.0),
+                                None,
+                            )
                             u.con_queue.pop(0)
+                            if existing is not None:
+                                proj = existing
+                            else:
+                                if spot_idx >= 0 and 'moho' in bname:
+                                    for old_uid in [o.uid for o in self.units.values() if o.spot_idx == spot_idx and o.team == t and 'moho' not in o.def_name]:
+                                        self._remove_unit(old_uid)
+                                elif spot_idx < 0:
+                                    tx, tz = self._find_clear_build_site(bname, tx, tz)
+                                proj = self._spawn_unit(bname, t, tx, tz, build=0.01, spot_idx=spot_idx)
+                                if proj is not None:
+                                    unfinished.append(proj)
                             if proj is not None:
                                 u.active_proj_uid = proj.uid
+                                u.cmd, u.p1, u.p3 = -proj.def_id, proj.x, proj.z
                                 u.stance = STANCE_HOLD
                                 bldg_bp[proj.uid] = bldg_bp.get(proj.uid, 0.0) + bp
                         else:
@@ -1055,7 +1322,12 @@ class ProxyMatchEnv:
                         tgt = self.units.get(tuid)
                         if tgt is None or tgt.team != t:
                             u.con_queue.pop(0)
+                            if not u.con_queue:
+                                u.cmd = 0
+                                u.p1 = u.p2 = u.p3 = 0.0
+                                u.stance = STANCE_HOLD
                         else:
+                            u.cmd, u.p1 = qcmd, float(tgt.uid)
                             d_t = math.hypot(tgt.x - u.x, tgt.z - u.z)
                             if d_t <= bdist + 64.0:
                                 u.stance = STANCE_HOLD
@@ -1084,6 +1356,19 @@ class ProxyMatchEnv:
                                 u.stance, u.order_x, u.order_z = STANCE_MOVE, w.x, w.z
                         else:
                             u.con_queue.pop(0)
+                            if not u.con_queue:
+                                u.cmd = 0
+                                u.p1 = u.p2 = u.p3 = 0.0
+                                u.stance = STANCE_HOLD
+                elif u.cmd < 0 or u.cmd in (CMD_GUARD, CMD_REPAIR, CMD_RECLAIM):
+                    # Nothing active and queue empty -> truly idle
+                    u.cmd = 0
+                    u.p1 = u.p2 = u.p3 = 0.0
+                    u.stance = STANCE_HOLD
+                elif u.cmd == CMD_MOVE and math.hypot(u.order_x - u.x, u.order_z - u.z) <= 40.0:
+                    u.cmd = 0
+                    u.p1 = u.p2 = u.p3 = 0.0
+                    u.stance = STANCE_HOLD
 
             # Compute total metal & energy pull across all active projects (exact Spring formula)
             m_pull = 0.0
@@ -1120,39 +1405,67 @@ class ProxyMatchEnv:
                 e_pull += ep
                 fac_pulls.append((fac, bname, rate, mp, ep))
 
-            # Exact Spring stall scaling
+            # Exact per-resource Spring stall scaling (zero-energy solars never stall on energy!)
             m_avail = m_cur + m_inc * dt + reclaim_m
             e_avail = e_cur + e_inc * dt - (e_upkeep_fixed + conv_e_used) * dt
             build_e_pull = max(0.0, e_pull - (e_upkeep_fixed + conv_e_used))
             m_scale = min(1.0, max(0.0, m_avail) / max(1e-6, m_pull * dt)) if m_pull > 0.0 else 1.0
             e_scale = min(1.0, max(0.0, e_avail) / max(1e-6, build_e_pull * dt)) if build_e_pull > 0.0 else 1.0
-            stall = min(m_scale, e_scale)
+
+            m_exp = 0.0
+            e_exp = e_upkeep_fixed + conv_e_used
 
             # Advance building construction
             for proj, rate, mp, ep in bldg_pulls:
-                dprog = rate * dt * stall
+                sc = m_scale if ep <= 0.0 else (e_scale if mp <= 0.0 else min(m_scale, e_scale))
+                dprog = rate * dt * sc
                 proj.build = min(1.0, proj.build + dprog)
-                proj.hp = min(proj.max_hp, proj.hp + proj.max_hp * dprog)
+                if proj.build >= 0.999:
+                    proj.build = 1.0
+                proj.hp = proj.max_hp if proj.build >= 1.0 else min(proj.max_hp, proj.hp + proj.max_hp * dprog)
+                m_exp += mp * sc
+                e_exp += ep * sc
 
-            # Advance factory production
+            # Advance factory production (updating the live unfinished unit sitting on the factory pad)
             for fac, bname, rate, mp, ep in fac_pulls:
-                fac.fac_prog += rate * dt * stall
-                if fac.fac_prog >= 1.0:
+                sc = m_scale if ep <= 0.0 else (e_scale if mp <= 0.0 else min(m_scale, e_scale))
+                dprog = rate * dt * sc
+                fac.fac_prog = min(1.0, fac.fac_prog + dprog)
+                m_exp += mp * sc
+                e_exp += ep * sc
+                child = self.units.get(fac.active_unit_uid) if fac.active_unit_uid >= 0 else None
+                if child is not None and child.build < 1.0:
+                    child.build = min(1.0, fac.fac_prog)
+                    child.hp = min(child.max_hp, max(1.0, child.max_hp * child.build))
+                if fac.fac_prog >= 0.999:
                     fac.fac_prog = 0.0
                     built_name = fac.fac_queue.pop(0)
                     if fac.fac_repeat:
                         fac.fac_queue.append(built_name)
+                    fac.active_unit_uid = -1
                     ang = self.rng.uniform(-0.8, 0.8) + math.atan2(fac.rally_z - fac.z, fac.rally_x - fac.x)
-                    sx = fac.x + math.cos(ang) * 72.0
-                    sz = fac.z + math.sin(ang) * 72.0
-                    child = self._spawn_unit(built_name, t, sx, sz, build=1.0)
+                    mx, mz = self.map_data.map_size
+                    sx = max(48.0, min(mx - 48.0, fac.x + math.cos(ang) * 72.0))
+                    sz = max(48.0, min(mz - 48.0, fac.z + math.sin(ang) * 72.0))
+                    if child is None:
+                        child = self._spawn_unit(built_name, t, sx, sz, build=1.0)
+                    else:
+                        child.build = 1.0
+                        child.hp = child.max_hp
+                        child.x, child.z = sx, sz
+                        sl_c = self._uid_to_slot.get(child.uid)
+                        if sl_c is not None:
+                            self.sim.pos[0, sl_c, 0] = sx
+                            self.sim.pos[0, sl_c, 1] = sz
+                            self.sim.hp[0, sl_c] = child.max_hp
+                            self.sim.para_hp[0, sl_c] = 0.0
                     if child is not None and not self.raw_units[built_name].get('isBuilder'):
                         child.stance = STANCE_FIGHT
                         child.order_x, child.order_z = fac.rally_x, fac.rally_z
+                        if fac.rally_cmd in (CMD_MOVE, CMD_FIGHT, CMD_PATROL):
+                            child.cmd, child.p1, child.p3 = fac.rally_cmd, fac.rally_x, fac.rally_z
 
             # Update resource banks & telemetry
-            m_exp = m_pull * stall
-            e_exp = e_upkeep_fixed + conv_e_used + build_e_pull * stall
             m_cur = max(0.0, min(m_stor, m_cur + (m_inc - m_exp) * dt + reclaim_m))
             e_cur = max(0.0, min(e_stor, e_cur + (e_inc - e_exp) * dt))
             self.resources[t] = [m_cur, m_stor, m_pull, m_inc + reclaim_m / max(dt, 0.05), m_exp, e_cur, e_stor, e_pull, e_inc, e_exp]
@@ -1166,28 +1479,33 @@ class ProxyMatchEnv:
             self._stats_dirty = False
 
         # Push mutable stance/order_pos/hp/unfinished-stun into persistent slots
+        prev_hp: dict[int, float] = {}
         for u in self.units.values():
             sl = self._uid_to_slot[u.uid]
+            prev_hp[u.uid] = u.hp
             self.sim.hp[0, sl] = u.hp
             self.sim.stance[0, sl] = u.stance if u.build >= 1.0 else STANCE_HOLD
             self.sim.order_pos[0, sl, 0] = u.order_x
             self.sim.order_pos[0, sl, 1] = u.order_z
             if u.build < 1.0:
                 self.sim.para_hp[0, sl] = u.max_hp * 1.15
+            elif self.sim.para_hp[0, sl] > u.max_hp:
+                self.sim.para_hp[0, sl] = 0.0
 
         self.sim.done.zero_()
         self.sim.dmg_dealt.zero_()
         self.sim.step_tick(dt=dt, max_time_s=99999.0, stalemate_s=99999.0)
 
         new_pos = self.sim.pos[0].cpu().numpy()
+        new_vel = self.sim.vel[0].cpu().numpy()
         new_hp = self.sim.hp[0].cpu().numpy()
         new_alive = self.sim.alive[0].cpu().numpy()
         d0 = float(self.sim.dmg_dealt[0, 0].item())
         d1 = float(self.sim.dmg_dealt[0, 1].item())
-        self.stats[0]['damage_dealt'] += d0
-        self.stats[1]['damage_received'] += d0
-        self.stats[1]['damage_dealt'] += d1
-        self.stats[0]['damage_received'] += d1
+        self.stats[0]['dealt'] += d0
+        self.stats[1]['received'] += d0
+        self.stats[1]['dealt'] += d1
+        self.stats[0]['received'] += d1
 
         in_los, in_rad = self.sim.fog_of_war_masks()
         los0 = in_los[0, 0].cpu().numpy()
@@ -1203,11 +1521,33 @@ class ProxyMatchEnv:
             sl = self._uid_to_slot[u.uid]
             if not new_alive[sl]:
                 dead_uids.append(u.uid)
+                dmg_taken = max(0.0, prev_hp.get(u.uid, 0.0))
+                if dmg_taken > 0.5 and len(self.damage_events[u.team]) < 128:
+                    self.damage_events[u.team].append({
+                        'unit': u.uid, 'def': u.def_id, 'damage': round(dmg_taken, 1),
+                        'x': round(u.x, 1), 'z': round(u.z, 1), 'para': 0, 'weapon': 0, 'frame': self.frame,
+                    })
             else:
-                if not self.raw_units[u.def_name].get('isBuilding'):
+                if not self.raw_units[u.def_name].get('isBuilding') and u.build >= 1.0:
                     u.x = float(new_pos[sl, 0])
                     u.z = float(new_pos[sl, 1])
-                u.hp = float(new_hp[sl])
+                    # Spring Unit_getVel is in elmos/frame (speed_elmos_per_s / 30.0)
+                    u.vx = float(new_vel[sl, 0]) / 30.0
+                    u.vz = float(new_vel[sl, 1]) / 30.0
+                    if u.vx * u.vx + u.vz * u.vz > 0.0025:
+                        h = math.atan2(u.vx, u.vz) * 32768.0 / math.pi
+                        u.heading = int(round(max(-32768.0, min(32767.0, h))))
+                else:
+                    u.vx = 0.0
+                    u.vz = 0.0
+                nhp = float(new_hp[sl])
+                dmg_taken = prev_hp.get(u.uid, nhp) - nhp
+                if dmg_taken > 0.5 and len(self.damage_events[u.team]) < 128:
+                    self.damage_events[u.team].append({
+                        'unit': u.uid, 'def': u.def_id, 'damage': round(dmg_taken, 1),
+                        'x': round(u.x, 1), 'z': round(u.z, 1), 'para': 0, 'weapon': 0, 'frame': self.frame,
+                    })
+                u.hp = nhp
                 if los0[sl]:
                     los_sets[0].add(u.uid)
                 if los1[sl]:
@@ -1218,9 +1558,11 @@ class ProxyMatchEnv:
                     rad_sets[1].add(u.uid)
 
         for uid in dead_uids:
-            u = self.units[uid]
-            self.stats[u.team]['units_lost'] += 1.0
-            self.stats[1 - u.team]['units_killed'] += 1.0
+            u = self.units.get(uid)
+            if u is None:
+                continue
+            self.stats[u.team]['died'] += 1
+            self.stats[1 - u.team]['killed'] += 1
             wm = float(self.raw_units[u.def_name].get('wreckMetal', 0.0))
             if wm > 5.0 and len(self.wrecks) < 256:
                 self.wrecks.append(_Wreck(u.x, u.z, wm))
@@ -1235,14 +1577,27 @@ class ProxyMatchEnv:
         units_out: list[dict[str, Any]] = []
         for u in self.units.values():
             if u.team == seat:
-                rel, los_bits = 0, 1
+                rel, los_bits = 0, 7
             elif u.uid in los_set:
-                rel, los_bits = 2, 1
+                rel, los_bits = 2, 7
             elif u.uid in rad_set:
                 rel, los_bits = 3, 2
             else:
                 continue
-            qlen = len(u.fac_queue) if self.raw_units[u.def_name].get('isFactory') else len(u.con_queue)
+            ud_u = self.raw_units[u.def_name]
+            if ud_u.get('isFactory'):
+                qlen = len(u.fac_queue)
+                # BarGymAI factory_rally_compat=true: report rally cmd (0 if unset) while qlen is queue length
+                cmd_out = u.rally_cmd if u.rally_cmd in (CMD_MOVE, CMD_FIGHT, CMD_PATROL) else 0
+                p1_out = int(round(u.rally_x)) if cmd_out else 0
+                p3_out = int(round(u.rally_z)) if cmd_out else 0
+            else:
+                qlen = len(u.con_queue) + (1 if u.active_proj_uid >= 0 else 0)
+                cmd_out = u.cmd
+                if cmd_out != 0 and qlen == 0:
+                    qlen = 1
+                p1_out = int(round(u.p1))
+                p3_out = int(round(u.p3))
             units_out.append({
                 'id': u.uid,
                 'def': u.def_id if rel != 3 else 0,
@@ -1250,35 +1605,45 @@ class ProxyMatchEnv:
                 'x': round(u.x, 1),
                 'z': round(u.z, 1),
                 'y': 0.0,
-                'heading': 0,
-                'vx': 0.0,
-                'vz': 0.0,
+                'heading': u.heading if rel != 3 else 0,
+                'vx': round(u.vx, 3) if rel != 3 else 0.0,
+                'vz': round(u.vz, 3) if rel != 3 else 0.0,
                 'hp': int(round(u.hp)) if rel != 3 else -1,
                 'maxhp': int(round(u.max_hp)) if rel != 3 else -1,
-                'build': round(u.build, 3),
+                'build': round(u.build, 3) if rel != 3 else 0.0,
                 'para': 0,
-                'cmd': u.cmd if rel == 0 else 0,
-                'p1': int(round(u.p1)) if rel == 0 else 0,
+                'cmd': cmd_out if rel == 0 else 0,
+                'p1': p1_out if rel == 0 else 0,
                 'p2': int(round(u.p2)) if rel == 0 else 0,
-                'p3': int(round(u.p3)) if rel == 0 else 0,
+                'p3': p3_out if rel == 0 else 0,
                 'qlen': qlen if rel == 0 else 0,
+                'commands': self._unit_commands_cache.get(u.def_name, []) if rel == 0 else [],
                 'rel': rel,
                 'los': los_bits,
             })
+        dmg_out = list(self.damage_events[seat])
+        self.damage_events[seat].clear()
+        st = dict(self.stats[seat])
+        st['frame'] = self.frame
         return {
+            'seq': self._seq,
             'frame': self.frame,
             'map': self.map_data.name,
             'map_size': [mx, mz],
             'team': seat,
             'ally': seat,
+            'control_kind': 'praetor',
+            'dispatched': self.dispatched[seat],
+            'acknowledged': self.acknowledged[seat],
             'players': [
-                {'team': 0, 'ally': 0, 'x': self.start_pos[0][0], 'z': self.start_pos[0][1], 'faction': self.cfg.sides[0]},
-                {'team': 1, 'ally': 1, 'x': self.start_pos[1][0], 'z': self.start_pos[1][1], 'faction': self.cfg.sides[1]},
+                {'team': 0, 'ally': 0, 'x': self.start_pos[0][0], 'z': self.start_pos[0][1], 'faction': self.cfg.sides[0], 'dead': False},
+                {'team': 1, 'ally': 1, 'x': self.start_pos[1][0], 'z': self.start_pos[1][1], 'faction': self.cfg.sides[1], 'dead': False},
             ],
             'wind': round(self.wind, 2),
             'resources': [round(v, 2) for v in self.resources[seat]],
             'units': units_out,
-            'stats': dict(self.stats[seat]),
+            'stats': st,
+            'damage': dmg_out,
             'feedback': list(self.feedback[seat]),
             'paused': False,
             'spectator': False,
@@ -1288,6 +1653,7 @@ class ProxyMatchEnv:
         s = int(seed) if seed is not None else int(self.cfg.seed)
         self.rng = random.Random(s)
         self.frame = 0
+        self._seq = 1
         self.next_uid = 1
         self.units.clear()
         self.wrecks.clear()
@@ -1305,12 +1671,18 @@ class ProxyMatchEnv:
             [1000.0, 1000.0, 0.0, 0.0, 0.0, 1000.0, 1000.0, 0.0, 0.0, 0.0],
             [1000.0, 1000.0, 0.0, 0.0, 0.0, 1000.0, 1000.0, 0.0, 0.0, 0.0],
         ]
-        self.wind = self.rng.uniform(self.map_data.wind_min, self.map_data.wind_max)
+        # Spring starts wind at map midpoint (0.5 * (min + max)) then cycles every 15s (450 frames)
+        self.wind = 0.5 * (self.map_data.wind_min + self.map_data.wind_max)
+        self._wind_target = self.rng.uniform(self.map_data.wind_min, self.map_data.wind_max)
+        self._next_wind_frame = 450
         self.stats = [
-            {'damage_dealt': 0.0, 'damage_received': 0.0, 'units_killed': 0.0, 'units_lost': 0.0},
-            {'damage_dealt': 0.0, 'damage_received': 0.0, 'units_killed': 0.0, 'units_lost': 0.0},
+            {'dealt': 0.0, 'received': 0.0, 'killed': 0, 'died': 0},
+            {'dealt': 0.0, 'received': 0.0, 'killed': 0, 'died': 0},
         ]
         self.feedback = [[], []]
+        self.damage_events = [[], []]
+        self.dispatched = [0, 0]
+        self.acknowledged = [0, 0]
         self.done = False
         self.winner = None
         self.stop_reason = 'cap'
@@ -1358,6 +1730,7 @@ class ProxyMatchEnv:
             self._step_economy_and_production(dt)
             self._step_combat(dt)
         self.frame += int(self.cfg.cadence)
+        self._seq += 1
 
         # Check BAR elimination / commander-dead win condition (matches deathmode=com / elim)
         c0 = sum(1 for u in self.units.values() if u.team == 0)

@@ -320,6 +320,136 @@ def test_proxy_match_env_econ_and_production(tmp_path):
     lab = next(u for u in obs['units'] if u['rel'] == 0 and u['def'] == 104 and u['build'] >= 1.0)
     raider_did = env.name_to_engine_id['raider']
     obs, _, _, _, _ = env.step([{'command': -raider_did, 'units': [lab['id']], 'placement': 'none'}])
+    # Live unfinished unit appears on the factory pad immediately (matching real Spring!)
+    assert any(u['def'] == raider_did and u['build'] < 1.0 for u in obs['units'] if u['rel'] == 0)
     for _ in range(40):
         obs, _, _, _, _ = env.step()
-    assert any(u['def'] == raider_did for u in obs['units'] if u['rel'] == 0)
+    assert any(u['def'] == raider_did and u['build'] >= 1.0 for u in obs['units'] if u['rel'] == 0)
+
+
+def test_proxy_match_env_bargym_protocol_and_mechanics(tmp_path):
+    """Regression suite for BarGymAI protocol parity & BAR econ/queue mechanics."""
+    import json
+    from bar_gym.proxy.match import (
+        CMD_ATTACK,
+        CMD_FIGHT,
+        CMD_GUARD,
+        CMD_MOVE,
+        CMD_REPEAT,
+        ProxyMatchConfig,
+        ProxyMatchEnv,
+    )
+
+    raw = _synthetic_assets()
+    raw['units']['armcom'] = dict(
+        raw['units']['commander'], id=101, isBuilder=True, isCommander=True, canMove=True,
+        buildSpeed=300, buildDistance=145, metalMake=2, energyMake=30, metalStorage=500, energyStorage=500,
+        buildOptions=['armmex', 'armsolar', 'armlab'],
+    )
+    raw['units']['corcom'] = dict(raw['units']['armcom'], id=102)
+    raw['units']['armmex'] = dict(
+        raw['units']['mex'], id=103, metalCost=50, energyCost=500, buildTime=1800, extractsMetal=0.001,
+    )
+    raw['units']['armsolar'] = dict(
+        raw['units']['mex'], id=105, metalCost=155, energyCost=0, buildTime=2600,
+        extractsMetal=0.0, energyUpkeep=-20.0, energyStorage=50.0, xsize=4, zsize=4,
+    )
+    raw['units']['armlab'] = dict(
+        raw['units']['mex'], id=104, metalCost=500, energyCost=950, buildTime=5000, extractsMetal=0.0,
+        isFactory=True, isBuilder=True, buildSpeed=150, buildOptions=['raider', 'riot'], xsize=6, zsize=6,
+    )
+    ap = tmp_path / 'assets.json'
+    ap.write_text(json.dumps(raw), encoding='utf-8')
+    maps = {
+        'TestMap': {
+            'map': 'TestMap',
+            'map_size': [4096.0, 4096.0],
+            'wind_min': 4.0,
+            'wind_max': 16.0,
+            'tidal': 12.0,
+            'start_positions': [[600.0, 600.0], [3400.0, 3400.0]],
+            'metal': [{'x': 650.0, 'z': 600.0, 'metal': 2000.0}, {'x': 3350.0, 'z': 3400.0, 'metal': 2000.0}],
+        }
+    }
+    mp = tmp_path / 'maps.json'
+    mp.write_text(json.dumps(maps), encoding='utf-8')
+
+    env = ProxyMatchEnv(ProxyMatchConfig(
+        assets_path=ap, maps_json=mp, map_name='TestMap', opponent='NullAI',
+        max_frames=3600, max_units=32, device='cpu', random_start_positions=False,
+    ))
+    obs, info = env.reset(seed=1)
+
+    # 1. Exact BarGymAI map_info & UnitDef schema
+    mi = info['map_info']
+    assert mi['gravity'] == 120.0
+    assert mi['unit_stats_schema'] == 1
+    assert isinstance(mi['weapons'], dict) and len(mi['weapons']) > 0
+    raider_did = env.name_to_engine_id['raider']
+    riot_did = env.name_to_engine_id['riot']
+    assert mi['defs'][raider_did]['weapons'] is True
+    assert mi['defs'][raider_did]['nominalDps'] > 0.0
+    assert mi['defs'][raider_did]['weaponRange'] == pytest.approx(220.0)
+    assert 'radarRadius' in mi['defs'][raider_did]
+    assert mi['defs'][103]['weapons'] is False
+
+    # 2. Real map start positions & midpoint initial wind
+    com = next(u for u in obs['units'] if u['rel'] == 0)
+    assert abs(com['x'] - 600.0) <= 25.0 and abs(com['z'] - 600.0) <= 25.0
+    assert obs['wind'] == pytest.approx(10.0)
+    assert obs['control_kind'] == 'praetor'
+    assert set(('dealt', 'received', 'killed', 'died', 'frame')).issubset(obs['stats'].keys())
+
+    # 3. Supported commands list present on own units (critical for LivePolicy legality!)
+    assert CMD_MOVE in com['commands'] and CMD_FIGHT in com['commands']
+    assert CMD_ATTACK in com['commands'] and CMD_GUARD in com['commands']
+    assert -103 in com['commands'] and -104 in com['commands']
+    assert com['los'] == 7
+
+    # 4. Feedback status='dispatched' + INSERT_AFTER (opts=1) preserves active build!
+    obs, _, _, _, _ = env.step([{'id': 'o1', 'command': -104, 'units': [com['id']], 'point': [com['x'] + 70, com['z']]}])
+    assert obs['feedback'] and obs['feedback'][0]['status'] == 'dispatched'
+    assert obs['dispatched'] == 1
+    for _ in range(10):
+        obs, _, _, _, _ = env.step()
+    lab_unfin = next(u for u in obs['units'] if u['rel'] == 0 and u['def'] == 104)
+    assert 0.0 < lab_unfin['build'] < 1.0
+    prev_build = lab_unfin['build']
+
+    # Unfinished factory accepts build queue (opts=0, 128 ALT priority insert, 16 RIGHT cancel)
+    obs, _, _, _, _ = env.step([
+        {'id': 'q1', 'command': -raider_did, 'units': [lab_unfin['id']], 'options': 0, 'placement': 'none'},
+        {'id': 'q2', 'command': -riot_did, 'units': [lab_unfin['id']], 'options': 128, 'placement': 'none'},
+    ])
+    assert all(fb['status'] == 'dispatched' for fb in obs['feedback'])
+    lab_state = env.units[lab_unfin['id']]
+    assert lab_state.fac_queue == ['riot', 'raider']  # ALT=128 inserted at front!
+
+    # INSERT_AFTER (opts=1) on commander queues solar AFTER active lab without cancelling it!
+    obs, _, _, _, _ = env.step([
+        {'id': 'ins', 'command': -105, 'units': [com['id']], 'options': 1, 'point': [com['x'] - 70, com['z']]}
+    ])
+    obs, _, _, _, _ = env.step()
+    lab_now = next(u for u in obs['units'] if u['rel'] == 0 and u['def'] == 104)
+    assert lab_now['build'] > prev_build  # lab kept progressing!
+
+    # 5. Zero-energy solar builds at full metal speed even during 0-energy stall!
+    env.resources[0][5] = 0.0  # empty energy bank
+    for _ in range(55):
+        obs, _, _, _, _ = env.step()
+    assert any(u['def'] == 104 and u['build'] >= 1.0 for u in obs['units'] if u['rel'] == 0)
+    assert any(u['def'] == 105 and u['build'] >= 1.0 for u in obs['units'] if u['rel'] == 0)
+
+    # 6. Factory rally_compat reports cmd=0 when no rally set, qlen=len(fac_queue), and CMD_REPEAT supported
+    lab_done = next(u for u in obs['units'] if u['rel'] == 0 and u['def'] == 104)
+    assert lab_done['cmd'] == 0
+    assert CMD_REPEAT in lab_done['commands']
+    # Cancel head item via RIGHT (opts=16) removes unfinished unit cleanly
+    obs, _, _, _, _ = env.step([{'id': 'c1', 'command': -riot_did, 'units': [lab_done['id']], 'options': 16, 'placement': 'none'}])
+    assert 'riot' not in env.units[lab_done['id']].fac_queue
+
+    # 7. Non-build commands (MOVE/FIGHT) report qlen >= 1 while active (matching BarGymAI.cpp)
+    com_now = next(u for u in obs['units'] if u['id'] == com['id'])
+    obs, _, _, _, _ = env.step([{'id': 'mv1', 'command': CMD_MOVE, 'units': [com_now['id']], 'point': [com_now['x'] + 400, com_now['z']]}])
+    com_mv = next(u for u in obs['units'] if u['id'] == com['id'])
+    assert com_mv['cmd'] == CMD_MOVE and com_mv['qlen'] == 1
