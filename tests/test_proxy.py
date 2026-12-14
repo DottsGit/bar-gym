@@ -282,3 +282,44 @@ def test_evaluate_proxy_and_stratified_split():
     m = evaluate_proxy(sim, te, dt=0.2)
     assert m['decisive_acc'] == 1.0
     assert m['n_fights'] == len(te)
+
+
+def test_proxy_match_env_econ_and_production(tmp_path):
+    import json
+    from bar_gym.proxy.match import ProxyMatchConfig, ProxyMatchEnv
+
+    raw = _synthetic_assets()
+    # Add minimal armcom / armmex / armlab / armck to synthetic assets for offline match test
+    raw['units']['armcom'] = dict(
+        raw['units']['commander'], id=101, isBuilder=True, isCommander=True,
+        buildSpeed=300, buildDistance=160, metalMake=2, energyMake=30, metalStorage=500, energyStorage=500,
+        buildOptions=['armmex', 'armlab'],
+    )
+    raw['units']['corcom'] = dict(raw['units']['armcom'], id=102)
+    raw['units']['armmex'] = dict(
+        raw['units']['mex'], id=103, metalCost=50, energyCost=500, buildTime=1800, extractsMetal=0.001,
+    )
+    raw['units']['armlab'] = dict(
+        raw['units']['mex'], id=104, metalCost=500, energyCost=950, buildTime=5000, extractsMetal=0.0,
+        isFactory=True, isBuilder=True, buildSpeed=150, buildOptions=['raider'],
+    )
+    ap = tmp_path / 'assets.json'
+    ap.write_text(json.dumps(raw), encoding='utf-8')
+    env = ProxyMatchEnv(ProxyMatchConfig(assets_path=ap, opponent='NullAI', max_frames=3600, max_units=32, device='cpu'))
+    obs, info = env.reset(seed=7)
+    assert 'map_info' in info and len(info['map_info']['metal']) > 0
+    com = next(u for u in obs['units'] if u['rel'] == 0)
+    # Build mex near start, then lab, then queue raider
+    obs, _, _, _, _ = env.step([{'command': -103, 'units': [com['id']], 'point': [com['x'] + 40, com['z']]}])
+    for _ in range(25):
+        obs, _, _, _, _ = env.step()
+    assert any(u['def'] == 103 and u['build'] >= 1.0 for u in obs['units'] if u['rel'] == 0)
+    obs, _, _, _, _ = env.step([{'command': -104, 'units': [com['id']], 'point': [com['x'] + 80, com['z'] + 40]}])
+    for _ in range(45):
+        obs, _, _, _, _ = env.step()
+    lab = next(u for u in obs['units'] if u['rel'] == 0 and u['def'] == 104 and u['build'] >= 1.0)
+    raider_did = env.name_to_engine_id['raider']
+    obs, _, _, _, _ = env.step([{'command': -raider_did, 'units': [lab['id']], 'placement': 'none'}])
+    for _ in range(40):
+        obs, _, _, _, _ = env.step()
+    assert any(u['def'] == raider_did for u in obs['units'] if u['rel'] == 0)

@@ -168,6 +168,8 @@ class GpuProxySim:
         self.m_tme = torch.zeros((N, M, K), dtype=torch.float32, device=dev)
         self.m_tracks = torch.zeros((N, M, K), dtype=torch.bool, device=dev)
         self.m_high_traj = torch.zeros((N, M, K), dtype=torch.bool, device=dev)
+        self.m_fork_dmg = torch.zeros((N, M, K), dtype=torch.float32, device=dev)
+        self.m_pierce = torch.zeros((N, M, K), dtype=torch.bool, device=dev)
         self.m_dyn_exp = torch.zeros((N, M, K), dtype=torch.float32, device=dev)
         self.m_dyn_min = torch.zeros((N, M, K), dtype=torch.float32, device=dev)
         self.m_dyn_rng = torch.ones((N, M, K), dtype=torch.float32, device=dev)
@@ -254,6 +256,8 @@ class GpuProxySim:
         self.m_tme.copy_(a.w_tme[wid])
         self.m_tracks.copy_(a.w_tracks[wid])
         self.m_high_traj.copy_(a.w_high_traj[wid])
+        self.m_fork_dmg.copy_(a.w_fork_dmg[wid])
+        self.m_pierce.copy_(a.w_pierce[wid])
         self.m_dyn_exp.copy_(a.w_dyn_exp[wid])
         self.m_dyn_min.copy_(a.w_dyn_min[wid])
         self.m_dyn_rng.copy_(a.w_dyn_rng[wid].clamp(min=1.0))
@@ -278,7 +282,7 @@ class GpuProxySim:
         wt_fl = WEAPON_TYPE_IDS['flame']
         self._mount_has_aoe = [
             bool((al & (wid[:, :, k] > 0) & (~self.m_paralyzer[:, :, k]) & (self.m_wtype[:, :, k] != wt_fl)
-                  & ((self.m_aoe[:, :, k] > 15.0) | (self.m_proj[:, :, k] >= 3.0))).any().item())
+                  & ((self.m_aoe[:, :, k] > 15.0) | (self.m_proj[:, :, k] >= 3.0) | (self.m_fork_dmg[:, :, k] > 0.0) | self.m_pierce[:, :, k])).any().item())
             for k in range(MAX_WEAPON_MOUNTS)
         ]
 
@@ -388,7 +392,7 @@ class GpuProxySim:
             self.m_rel, self.m_salvo, self.m_proj, self.m_aoe, self.m_edge, self.m_pspd,
             self.m_acc, self.m_hmod, self.m_can_gnd, self.m_can_air, self.m_can_sub,
             self.m_max_angle, self.m_paralyzer, self.m_para_time, self.m_tme,
-            self.m_tracks, self.m_high_traj, self.m_dyn_exp,
+            self.m_tracks, self.m_high_traj, self.m_fork_dmg, self.m_pierce, self.m_dyn_exp,
             self.m_dyn_min, self.m_dyn_rng, self.m_dyn_inv, self._unit_jitter,
             self.econ, self.wind, self.dmg_dealt, self.init_metal, self.elapsed_s,
             self.last_dmg_s, self.done, self.winner,
@@ -704,12 +708,14 @@ class GpuProxySim:
             pspd = self.m_pspd[s, :, k].clamp(min=60.0)
             wtype = self.m_wtype[s, :, k]
             is_guided = self.m_tracks[s, :, k]
+            is_star_unguided = (wtype == wt_star) & (~is_guided)
             is_high_arty = (
                 self.m_high_traj[s, :, k]
                 | ((wtype == wt_cannon) & (self.m_rng[s, :, k] >= 650.0) & (pspd < 1500.0))
-                | ((wtype == wt_star) & (~is_guided))
+                | is_star_unguided
             )
-            arc_mul = torch.where(is_high_arty, torch.full_like(los_dist, 1.65), torch.ones_like(los_dist))
+            # StarburstLauncher (corhrk) launches vertically for ~2s before turning down onto target
+            arc_mul = torch.where(is_star_unguided, 2.50, torch.where(is_high_arty, 1.65, 1.0))
             t_flight = (los_dist / pspd) * arc_mul
 
             is_instant = (wtype == wt_beam) | (wtype == wt_light)
@@ -717,23 +723,21 @@ class GpuProxySim:
             is_direct_cannon = (~is_instant) & (~is_high_arty) & ((wtype == wt_cannon) | (wtype == wt_bomb) | (wtype == wt_flame))
 
             v_eff = torch.where(is_high_arty | is_unguided_rocket, v_full, 0.35 * v_full + 0.65 * v_perp)
+            # Long-range siege artillery (rng >= 900, e.g. legamcluster/corhrk) suffers higher dodge vs moving tanks
+            siege_arty_k = torch.where(self.m_rng[s, :, k] >= 900.0, p.arty_dodge_k * 1.45, p.arty_dodge_k)
             k_dodge = torch.where(
                 is_instant,
-                torch.zeros_like(los_dist),
+                0.0,
                 torch.where(
                     is_high_arty,
-                    torch.full_like(los_dist, p.arty_dodge_k),
+                    siege_arty_k,
                     torch.where(
                         is_unguided_rocket,
-                        torch.full_like(los_dist, p.rocket_dodge_k),
+                        p.rocket_dodge_k,
                         torch.where(
                             is_direct_cannon,
-                            torch.full_like(los_dist, p.cannon_dodge_k),
-                            torch.where(
-                                is_guided,
-                                torch.full_like(los_dist, p.missile_dodge_k),
-                                torch.full_like(los_dist, p.laser_dodge_k),
-                            ),
+                            p.cannon_dodge_k,
+                            torch.where(is_guided, p.missile_dodge_k, p.laser_dodge_k),
                         ),
                     ),
                 ),
@@ -794,16 +798,36 @@ class GpuProxySim:
 
             # Flame particles don't explode with full radial AoE splash onto surrounding units
             if p.aoe_scale > 0.0 and self._mount_has_aoe[k]:
-                has_aoe = fires & (~is_para) & (wtype != wt_flame) & ((aoe > 15.0) | is_shotgun)
-                eff_aoe = torch.where(is_shotgun, 85.0, aoe * p.aoe_scale)[:, :, None]
+                fork_k = self.m_fork_dmg[s, :, k]
+                is_fork = fork_k > 0.0
+                is_pierce = self.m_pierce[s, :, k]
+                has_aoe = fires & (~is_para) & (wtype != wt_flame) & ((aoe > 15.0) | is_shotgun | is_fork | is_pierce)
+                eff_aoe = torch.where(
+                    is_shotgun,
+                    85.0,
+                    torch.where(is_fork, 95.0, torch.where(is_pierce, 110.0, aoe * p.aoe_scale)),
+                )[:, :, None]
                 d_impact = dmat.gather(1, tgt_idx[:, :, None].expand(-1, -1, M))
                 d_surf = (d_impact - p.aoe_fpr_k * u_fpr_s[:, None, :]).clamp(min=0.0)
                 not_primary = self._arange_m != tgt_idx[:, :, None]
                 splash_mask = has_aoe[:, :, None] & is_enemy & dom_ok & not_primary & (d_surf < eff_aoe)
-                edge = torch.where(is_shotgun, 0.75, self.m_edge[s, :, k])[:, :, None]
+                edge = torch.where(
+                    is_shotgun,
+                    0.75,
+                    torch.where(is_fork, 1.0, torch.where(is_pierce, 0.70, self.m_edge[s, :, k])),
+                )[:, :, None]
                 falloff = (1.0 - (1.0 - edge) * (d_surf / eff_aoe.clamp(min=1.0))).clamp(min=0.0)
                 n_in_cone = splash_mask.float().sum(dim=2, keepdim=True).clamp(min=1.0)
-                splash_scale = torch.where(is_shotgun[:, :, None], 0.50 / n_in_cone, 1.0)
+                # Capped secondary hits: shotgun spreads 50% cone, chain-lightning forks to <=1.5 neighbors, railgun pierces <=1 behind
+                splash_scale = torch.where(
+                    is_shotgun[:, :, None],
+                    0.50 / n_in_cone,
+                    torch.where(
+                        is_fork[:, :, None],
+                        (1.5 / n_in_cone).clamp(max=1.0) * fork_k[:, :, None],
+                        torch.where(is_pierce[:, :, None], (1.0 / n_in_cone).clamp(max=1.0) * 0.70, 1.0),
+                    ),
+                )
                 splash_dmg = torch.where(
                     splash_mask,
                     (raw_salvo * p_hit * mount_eff)[:, :, None] * falloff * splash_scale,

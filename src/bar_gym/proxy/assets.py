@@ -706,6 +706,8 @@ class AssetTables:
     w_dmg_matrix: Any       # [W, A] float32 exact base damage per armor class
     w_cluster_dmg: Any      # [W, A] float32 additional cluster submunition damage per armor class
     w_dot_dmg: Any          # [W, A] float32 additional area-on-hit napalm/burn DoT damage per armor class
+    w_fork_dmg: Any         # [W] float32 chain-lightning fork fraction (spark_forkdamage, e.g. armzeus/armlatnk)
+    w_pierce: Any           # [W] bool railgun overpenetrate line-piercing flag (e.g. legsrail/legrail)
 
     # Default map elevation/slope grid [G, G]
     map_size: tuple[float, float]
@@ -764,6 +766,8 @@ class AssetTables:
         w_dmg_matrix = np.zeros((W, A), np.float32)
         w_cluster_dmg = np.zeros((W, A), np.float32)
         w_dot_dmg = np.zeros((W, A), np.float32)
+        w_fork_dmg = np.zeros(W, np.float32)
+        w_pierce = np.zeros(W, np.bool_)
 
         for wi in range(1, W):
             wn = weapon_names[wi]
@@ -851,6 +855,13 @@ class AssetTables:
                         w_dot_dmg[wi, aid] = total_dot
                 w_aoe[wi] = max(w_aoe[wi], dot_rng)
                 w_edge_eff[wi] = max(w_edge_eff[wi], 0.45)
+
+            # 3) Chain lightning fork (spark_forkdamage) & railgun overpenetrate (capped secondary hits, not 360° explosion)
+            fork_v = float(cp.get('spark_forkdamage', 0) or 0)
+            if fork_v > 0.0:
+                w_fork_dmg[wi] = min(1.0, fork_v)
+            if cp.get('overpenetrate'):
+                w_pierce[wi] = True
 
         # Build unit arrays
         health = np.ones(U, np.float32)
@@ -1114,6 +1125,8 @@ class AssetTables:
             w_dmg_matrix=t(w_dmg_matrix),
             w_cluster_dmg=t(w_cluster_dmg),
             w_dot_dmg=t(w_dot_dmg),
+            w_fork_dmg=t(w_fork_dmg),
+            w_pierce=t(w_pierce),
             map_size=map_size,
             elevation=t(h_grid),
             slope=t(s_grid),
